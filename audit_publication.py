@@ -13,9 +13,10 @@ import zipfile
 TEXT = {'.py', '.pyw', '.cmd', '.bat', '.ps1', '.sh', '.js', '.html', '.css',
         '.md', '.txt', '.json', '.yml', '.yaml', '.toml', '.ini', '.cfg', '.conf'}
 BLOCKED = {'collections', 'collections-backups', 'runtime', 'diagnostics', '.git',
-           '.venv', 'venv', 'node_modules', '__pycache__', '.media-cache', 'tools'}
+           '.venv', 'venv', 'node_modules', '__pycache__', '.media-cache', 'tools',
+           'htmlcov', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
 PRIVATE_FILES = {'.cloud-backup.json', '.reliability-settings.json', '.storage-settings.json',
-                 '.storage-cleanup-plan.json', '.shiguangji-backup.json'}
+                 '.storage-cleanup-plan.json', '.shiguangji-backup.json', '.coverage', 'coverage.xml'}
 RULES = {
     'github_token': r'\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,})',
     'aws_access_key': r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b',
@@ -46,9 +47,11 @@ def findings(name, data, private_terms=()):
     if (p.is_absolute() or '..' in parts or '\\' in name or ':' in name
             or any(part.casefold() in BLOCKED for part in parts)
             or p.name in PRIVATE_FILES or p.name.startswith('private-terms')
+            or p.name.startswith('.coverage.')
             or p.name.startswith('.env') and p.name != '.env.example'
             or p.name.casefold().startswith('cookies')
-            or p.suffix.lower() in {'.sqlite', '.sqlite3', '.db', '.log', '.pem', '.key', '.p12', '.pfx'}):
+            or p.suffix.lower() in {'.sqlite', '.sqlite3', '.db', '.log', '.pem', '.key', '.p12', '.pfx'}
+            or data.startswith(b'SQLite format 3\x00')):
         result.append({'file': name, 'kind': 'private_or_generated_path', 'line': 0})
     # Official embedded Python is checked against its pinned upstream hash by
     # build_portable; its binary data, licenses and standard library are not ours.

@@ -494,6 +494,24 @@ class MediaRecoveryTests(unittest.TestCase):
             self.assertEqual(report["status"], "found")
             self.assertEqual([entry["status"] for entry in report["entry_points"]], ["failed", "found"])
 
+    def test_cached_links_reads_compressed_raw_pages_and_skips_corrupt_gzip(self):
+        from shiguangji.storage import compressed_files as raw_files
+        player = f"https://twitter.com/i/videos/{PID}"
+        video = "https://video.twimg.com/ext_tw_video/123/pu/vid/1280x720/good.mp4"
+        item = {"key": "video.twimg.com/ext_tw_video/123/", "kind": "video", "reference_only": True, "urls": [], "path": ""}
+        with tempfile.TemporaryDirectory() as folder:
+            raw = Path(folder) / "raw";raw.mkdir()
+            raw_files.write_text(raw / "fixture.txt", (player + " " + video + "\n") * 20)
+            self.assertFalse((raw / "fixture.txt").exists())
+            self.assertTrue((raw / "fixture.txt.gz").is_file())
+            (raw / "broken.txt.gz").write_bytes(b"\x1f\x8bcorrupt")
+            post = post_with(item);collector = FixtureCollector(folder, post)
+            collector.client = PlayerWayback({player: []}, "")
+            engine = RecoveryEngine(collector, http=FixtureHTTP(collector.stop), discover=no_discovery, common_crawl=FixtureCC())
+            engine.cached_links([post])
+            self.assertEqual(engine.player_entries.get(PID), [(player, "local-cache:fixture.txt")])
+            self.assertEqual(engine.local_candidates.get(item["key"]), [(video, "local-cache:fixture.txt")])
+
     def test_file_reference_downloads_known_gif_video_without_metadata(self):
         url='https://video.twimg.com/tweet_video/Token.mp4'
         item={'key':'video.twimg.com/tweet_video/Token.mp4','kind':'video','reference_only':True,'urls':[url],'path':''}

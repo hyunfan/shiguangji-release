@@ -38,9 +38,9 @@ NOTICE = '已复制并校验表示目标目录读回校验通过；实际上传�
 RESTORE_NOTE = '''时光集恢复备份
 
 “恢复包”文件夹里的每个 ZIP 保存一个博主的完整恢复备份。
-先下载并完整解压所需 ZIP，再使用时光集的 backup_library.py，
+先下载并完整解压所需 ZIP，再使用时光集的 shiguangji/storage/backup_library.py，
 将 --restore 指向解压目录中的博主 JSON，--restore-to 指向新的空目录。
-示例：python backup_library.py --restore "解压目录/alice.json" --restore-to "新的恢复目录"
+示例：python shiguangji/storage/backup_library.py --restore "解压目录/alice.json" --restore-to "新的恢复目录"
 请保留解压后的 objects 文件夹和数据库 ZIP；不要只取出博主 JSON。
 便携版使用包内 python/python.exe，无需另行安装 Python。
 

@@ -76,6 +76,17 @@ class PublicationAuditTests(unittest.TestCase):
             self.assertEqual(len(result['files']), 2)
             self.assertEqual(result['findings'][0]['kind'], 'private_or_generated_path')
 
+    def test_coverage_and_extensionless_sqlite_are_rejected(self):
+        for name, payload in (
+            ('.coverage', b''),
+            ('.coverage.worker1', b'{}'),
+            ('coverage.xml', b'<coverage/>'),
+            ('cache_blob', b'SQLite format 3\x00' + b'\x00' * 84),
+        ):
+            with self.subTest(name=name):
+                result = findings(name, payload)
+                self.assertEqual(result, [{'file': name, 'kind': 'private_or_generated_path', 'line': 0}])
+
 
 if __name__ == '__main__':
     unittest.main()

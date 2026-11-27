@@ -12,6 +12,7 @@ from shiguangji.sources.archive_http import media_search_prefix
 from shiguangji.media.media_files import media_extension
 from shiguangji.platforms.extractor import X_HOSTS, media_item
 from shiguangji.sources.source_http import SourceClient
+from shiguangji.storage import compressed_files as raw_files
 from shiguangji.core.core_errors import failure_kind
 from shiguangji.core.atomic_io import atomic_write_bytes
 
@@ -159,9 +160,15 @@ class RecoveryEngine:
         prefixes={m['key']:video_identity(m) or m['key'] for p in posts for m in p['media'] if m['kind']=='video' and m['status']!='saved'}
         if not prefixes:return
         pending_ids={p['id'] for p in posts if any(m['kind']=='video' and m['status']!='saved' for m in p['media'])}
-        for path in (self.c.folder/'raw').glob('*.txt'):
+        raw_folder=self.c.folder/'raw'
+        if not raw_folder.is_dir():return
+        for path in sorted(raw_files.logical_files(raw_folder)):
+            if path.suffix!='.txt':continue
             self.http.check()
-            raw=html.unescape(path.read_text(encoding='utf-8',errors='replace')).replace('\\/','/').replace('\\u002F','/').replace('\\u002f','/').replace('\\u0026','&')
+            try:
+                raw=html.unescape(raw_files.read_text(path)).replace('\\/','/').replace('\\u002F','/').replace('\\u002f','/').replace('\\u0026','&')
+            except (OSError,ValueError,EOFError):
+                continue
             raw=unquote(raw)
             # Only endpoints literally present in the cache are followed. The
             # post ID in /i/videos must be one of this run's missing videos;

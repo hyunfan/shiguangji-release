@@ -27,6 +27,11 @@ venv/
 node_modules/
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
 *.py[cod]
 *.sqlite
 *.sqlite-*
