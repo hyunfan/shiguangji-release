@@ -102,7 +102,7 @@ def backup_collection(base,handle,destination,progress=lambda text:None):
                 require_space(destination,source.stat().st_size*2)
                 out=temp/relative;out.parent.mkdir(parents=True,exist_ok=True)
                 sqlite_copy(source,out);metadata[relative]=out
-            for relative in (handle+'/manifest.json',handle+'/.network-retry.json','.task-queue.json'):
+            for relative in (handle+'/manifest.json',handle+'/.network-retry.json',handle+'/.cloud-offloaded.json','.task-queue.json'):
                 source=base/relative
                 if source.is_file():
                     out=temp/relative;out.parent.mkdir(parents=True,exist_ok=True)
@@ -132,6 +132,41 @@ def backup_collection(base,handle,destination,progress=lambda text:None):
                 try:candidate.unlink()
                 except OSError:pass
         return {'path':str(state_path),'files':len(records),'copied':added,'verified':True}
+
+
+def collection_needs_backup(base, handle, destination):
+    """True when a finished collection has local files not yet captured in its backup index."""
+    base, destination = Path(base).resolve(), Path(destination).resolve()
+    handle = collection_key(handle)
+    folder = base / handle
+    if not (folder / 'manifest.json').is_file():
+        return False
+    state_path = destination / (handle + '.json')
+    local_files = {}
+    for subtree in ('media', 'raw'):
+        sub = folder / subtree
+        if not sub.is_dir():
+            continue
+        sources = stored.logical_files(sub) if subtree == 'raw' else sub.rglob('*')
+        for source in sources:
+            if stored.exists(source) and source.suffix not in {'.part', '.tmp'} and not source.is_symlink():
+                local_files[source.relative_to(base).as_posix()] = source
+    if not state_path.is_file():
+        return True
+    if not local_files and (folder / '.cloud-offloaded.json').is_file():
+        return False
+    try:
+        snapshot = json.loads(state_path.read_text(encoding='utf-8'))
+        recorded = snapshot.get('files', {})
+        if set(local_files) - set(recorded):
+            return True
+        for rel, source in local_files.items():
+            st = stored.logical_stat(source)
+            if recorded.get(rel, {}).get('fingerprint') != [st.st_size, st.st_mtime_ns]:
+                return True
+        return False
+    except (OSError, ValueError, TypeError):
+        return True
 
 
 def restore_backup(state_path,target):

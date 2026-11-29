@@ -96,9 +96,11 @@
     if(cloud){
       if(!state.cloudFormReady){
         $('cloud-backup-enabled').checked=cloud.enabled;
-        $('cloud-backup-path').value=cloud.destination||'';
+        $('cloud-backup-path').value=cloud.destination||cloud.default_destination||'';
+        $('cloud-backup-cleanup').checked=Boolean(cloud.cleanup_local);
         state.cloudFormReady=true;
       }
+      $('cloud-backup-sync').disabled=state.actionPending||!cloud.enabled||cloud.state==='copying';
       const cloudState=!cloud.enabled?'已关闭':({
         copying:'正在复制',
         retrying:'复制受阻，等待重试',
@@ -231,9 +233,11 @@
   $('cloud-backup-save').addEventListener('click',()=>action('/api/cloud-backup',{
     enabled:$('cloud-backup-enabled').checked,
     destination:$('cloud-backup-path').value,
+    cleanup_local:$('cloud-backup-cleanup').checked,
   },()=>{
     state.cloudFormReady=false;
   }));
+  $('cloud-backup-sync').addEventListener('click',()=>action('/api/cloud-backup/sync',{}));
   for(const [id,key] of [['backup-after-task','backup_after_task'],['resume-after-crash','resume_queue_after_crash']]){
     $(id).addEventListener('change',()=>action('/api/reliability',{[key]:$(id).checked}));
   }

@@ -34,6 +34,7 @@ CHUNK = 1024 * 1024
 STALL_SECONDS = 180
 SCAN_SECONDS = 60
 RETRY_SECONDS = 300
+DEFAULT_DESTINATION = r'H:\时光集备份'
 NOTICE = '已复制并校验表示目标目录读回校验通过；实际上传是否完成，请在所用网盘客户端或服务端确认。'
 RESTORE_NOTE = '''时光集恢复备份
 
@@ -58,6 +59,7 @@ def backup_root(base):
 def config(base):
     saved = read_json(Path(base) / '.cloud-backup.json')
     return {'enabled': saved.get('enabled') is True, 'destination': saved.get('destination', ''),
+            'cleanup_local': saved.get('cleanup_local') is True,
             'library_id': saved.get('library_id', '')}
 
 
@@ -77,11 +79,16 @@ def validate_destination(base, destination):
 
 
 def save_config(base, values):
-    if set(values) != {'enabled', 'destination'} or type(values['enabled']) is not bool:
+    allowed = {'enabled', 'destination', 'cleanup_local'}
+    if (not isinstance(values, dict) or not ({'enabled', 'destination'} <= set(values) <= allowed)
+            or type(values['enabled']) is not bool
+            or ('cleanup_local' in values and type(values['cleanup_local']) is not bool)):
         raise ValueError('网盘备份设置无效。')
     old = config(base)
+    cleanup_local = values['cleanup_local'] if 'cleanup_local' in values else old['cleanup_local']
     destination = validate_destination(base, values['destination']) if values['enabled'] or values['destination'] else ''
-    result = {**values, 'destination': destination, 'library_id': old['library_id'] or uuid.uuid4().hex}
+    result = {'enabled': values['enabled'], 'destination': destination, 'cleanup_local': cleanup_local,
+              'library_id': old['library_id'] or uuid.uuid4().hex}
     write_json(Path(base) / '.cloud-backup.json', result)
     return result
 
@@ -289,11 +296,12 @@ def copy_snapshot(index, destination, pulse, *, library_id='', destination_id=''
     return receipt
 
 
-def copy_round(base, destination, library_id, control, username=None):
+def copy_round(base, destination, library_id, control, username=None, *, sync_all=False, cleanup_local=False):
+    from shiguangji.storage.backup_library import backup_collection, collection_needs_backup
+    from shiguangji.storage.collection_lock import collection_is_busy
     root, destination, control = backup_root(base), Path(destination), Path(control)
-    receipts = read_json(control / 'receipts.json')
-    indexes = [root / (collection_key(username) + '.json')] if username else sorted(root.glob('*.json'))
-    state = {'state': 'copying', 'total': len(indexes), 'submitted': 0, 'pending': len(indexes),
+    root.mkdir(parents=True, exist_ok=True)
+    state = {'state': 'copying', 'total': 0, 'submitted': 0, 'pending': 0,
              'destination': str(destination), 'message': '正在检查本地备份。'}
     last_report = 0.0
 
@@ -306,7 +314,22 @@ def copy_round(base, destination, library_id, control, username=None):
             last_report = time.monotonic()
 
     pulse(force=True)
-    pending, errors = [], []
+    errors = []
+    if sync_all and not username:
+        candidates = sorted(p.parent.name for p in Path(base).glob('*/manifest.json')
+                            if not collection_is_busy(p.parent) and read_json(p).get('status') != 'running')
+        need_bkp = [h for h in candidates if collection_needs_backup(base, h, root)]
+        for idx, handle in enumerate(need_bkp, 1):
+            pulse(handle=handle, message=f'正在生成本地增量备份 ({idx}/{len(need_bkp)}) · @{handle}', force=True)
+            try:
+                backup_collection(base, handle, root, lambda msg, h=handle: pulse(message=f'@{h}：{msg}'))
+            except Exception as error:
+                errors.append(handle + '：' + str(error)[:120])
+    receipts = read_json(control / 'receipts.json')
+    indexes = [root / (collection_key(username) + '.json')] if username else sorted(root.glob('*.json'))
+    state.update(total=len(indexes), pending=len(indexes))
+    pulse(force=True)
+    pending = []
     for index in indexes:
         try:
             snapshot, raw, revision = checked_snapshot(index)
@@ -336,8 +359,20 @@ def copy_round(base, destination, library_id, control, username=None):
                 write_json(control / 'receipts.json', receipts)
                 state['submitted'] += 1
                 state['pending'] -= 1
+    offload_note = ''
+    if cleanup_local and not username and state['submitted'] > 0:
+        try:
+            from shiguangji.storage.cloud_offload import offload_synced_library
+            with prevent_idle_sleep():
+                offload = offload_synced_library(base, destination, library_id, control, pulse=pulse)
+            state['offload'] = offload
+            if offload['total_bytes_freed'] > 0:
+                gib = offload['total_bytes_freed'] / (1024 ** 3)
+                offload_note = f" 已释放本地空间 {gib:.2f} GiB（保留帖子与云端读取）。" if gib >= 0.1 else f" 已释放本地空间 {offload['total_bytes_freed'] / (1024 ** 2):.1f} MiB。"
+        except Exception as error:
+            errors.append('释放本地空间：' + str(error)[:120])
     pulse(state='retrying' if errors else 'submitted' if indexes else 'waiting', handle='', file=0, total_files=0,
-          message=('部分备份未复制，将重试：' + '；'.join(errors[:3])) if errors else NOTICE if indexes else '等待归档任务生成本地备份。', force=True)
+          message=('部分备份未复制，将重试：' + '；'.join(errors[:3])) if errors else (NOTICE + offload_note) if indexes else '等待归档任务生成本地备份。', force=True)
     return state
 
 
@@ -351,6 +386,7 @@ class CloudBackup:
         self.stopped = threading.Event()
         self.current = {'state': 'disabled', 'message': '网盘备份未启用。'}
         self.generation = 0
+        self.sync_requested = False
         self.thread = None
 
     def start(self):
@@ -366,10 +402,23 @@ class CloudBackup:
             self.wake.set()
             return self.snapshot()
 
+    def trigger_sync(self):
+        with self.lock:
+            saved = config(self.base)
+            if not saved['enabled'] or not saved['destination']:
+                raise ValueError('请先勾选“同时备份到同步或挂载目录”并保存网盘备份文件夹（如 H:\\时光集备份）。')
+            self.sync_requested = True
+            self.generation += 1
+            self.current.update(state='copying', message='正在检查合集备份并同步到网盘目录…')
+            self.wake.set()
+            return self.snapshot()
+
     def snapshot(self):
         with self.lock:
             saved = config(self.base)
-            return {**self.current, 'enabled': saved['enabled'], 'destination': saved['destination'], 'notice': NOTICE}
+            return {**self.current, 'enabled': saved['enabled'], 'destination': saved['destination'],
+                    'cleanup_local': saved['cleanup_local'], 'default_destination': DEFAULT_DESTINATION,
+                    'notice': NOTICE}
 
     def update(self, **values):
         with self.lock:
@@ -381,13 +430,17 @@ class CloudBackup:
         if self.thread:
             self.thread.join(timeout=5)
 
-    def execute(self, saved, generation):
+    def execute(self, saved, generation, *, sync_all=False):
         self.control.mkdir(parents=True, exist_ok=True)
         progress = self.control / 'progress.json'
         progress.unlink(missing_ok=True)
         command = [sys.executable, str(Path(__file__).absolute()), '--base', str(self.base),
                    '--destination', saved['destination'], '--library-id', saved['library_id'],
                    '--control', str(self.control), '--parent-pid', str(os.getpid())]
+        if sync_all:
+            command.append('--sync-all')
+        if saved.get('cleanup_local'):
+            command.append('--cleanup-local')
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         last_change, last_stamp = time.monotonic(), None
@@ -418,10 +471,12 @@ class CloudBackup:
             with self.lock:
                 self.wake.clear()
                 saved, generation = config(self.base), self.generation
+                sync_all = self.sync_requested
+                self.sync_requested = False
             delay = SCAN_SECONDS
             if saved['enabled']:
                 try:
-                    self.execute(saved, generation)
+                    self.execute(saved, generation, sync_all=sync_all)
                     failures = 0
                 except Exception as error:
                     failures += 1
@@ -440,6 +495,8 @@ def main():
     parser.add_argument('--control', type=Path, required=True)
     parser.add_argument('--parent-pid', type=int)
     parser.add_argument('--username', help='Optional one-collection verification run')
+    parser.add_argument('--sync-all', action='store_true')
+    parser.add_argument('--cleanup-local', action='store_true')
     args = parser.parse_args()
     if args.parent_pid:
         from shiguangji.system.process_reference import ProcessReference
@@ -451,7 +508,8 @@ def main():
         threading.Thread(target=watch_parent, daemon=True).start()
     try:
         with collection_lock(args.control):
-            result = copy_round(args.base, args.destination, args.library_id, args.control, args.username)
+            result = copy_round(args.base, args.destination, args.library_id, args.control, args.username,
+                                sync_all=args.sync_all, cleanup_local=args.cleanup_local)
         return 1 if result['state'] == 'retrying' else 0
     except Exception as error:
         state = read_json(args.control / 'progress.json')

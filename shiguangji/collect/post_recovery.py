@@ -9,10 +9,15 @@ from shiguangji.core.archive_support import now
 
 def recent_check(post, force=False):
     if force or not post.get('public_text_checked_at'):return False
-    reports=list(post.get('source_checks',{}).values())
+    checks=post.get('source_checks',{})
+    reports=list(checks.values()) if isinstance(checks,dict) else []
     if not reports:return False
-    # Failed/deferred sources remain retryable; transport applies the cooldown.
-    if any(r.get('status') in {'unavailable','rate_limited','pending'} for r in reports):return False
+    primary=checks.get('syndication',{}) if isinstance(checks,dict) else {}
+    primary_definitive=primary.get('status') in {'not_found','no_media','found','restricted'}
+    # Failed/deferred primary sources remain retryable; a secondary mirror's non-JSON
+    # error page on an already confirmed deleted tweet must not defeat 24h caching.
+    relevant=[primary] if primary_definitive else reports
+    if any(r.get('status') in {'unavailable','rate_limited','pending'} for r in relevant):return False
     try:
         # Media discovery shares source_checks and can refresh it independently.
         # It must not extend the lifetime of an older text-only lookup.

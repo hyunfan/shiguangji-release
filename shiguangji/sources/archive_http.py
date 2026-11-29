@@ -185,6 +185,16 @@ def media_search_prefix(item):
         path = re.sub(r"\.(jpg|jpeg|png|gif|webp|avif)$", "", path, flags=re.I)
     return f"{u.hostname}{path}"
 
+def video_search_prefix(item):
+    if item.get("kind") != "video":
+        return ""
+    for url in item.get("urls", []):
+        u = urlsplit(url)
+        match = re.match(r"^/(ext_tw_video|amplify_video)/(\d+)/", u.path)
+        if u.hostname == "video.twimg.com" and match:
+            return f"video.twimg.com/{match[1]}/{match[2]}/"
+    return ""
+
 def validate_replay_target(requested, received):
     if not re.match(r"https://web\.archive\.org/web/\d", requested):
         return

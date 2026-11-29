@@ -1355,3 +1355,53 @@ test('history retry with an uncertain response is never automatically repeated',
   await settle();await app.get('history-open').fire('click');await historyButtons(app)[1].fire('click');await app.tick();
   assert.equal(app.posts().length,1);assert.match(app.get('history-error').textContent,/response lost/);
 });
+
+test('cloud backup pre-fills default 115 path, saves cleanup_local and triggers manual sync',async()=>{
+  let cloud={enabled:true,destination:'',default_destination:'H:\\时光集备份',cleanup_local:false,state:'waiting',message:'等待检查'};
+  const app=createApp({handler:(call,server)=>{
+    if(call.path==='/api/state')return response({token:server.token,capabilities:[],stages:{},job:idleJob(),cloud_backup:cloud});
+    if(call.path==='/api/cloud-backup'){
+      cloud={...cloud,enabled:call.body.enabled,destination:call.body.destination,cleanup_local:call.body.cleanup_local};
+      return response({ok:true,cloud_backup:cloud});
+    }
+    if(call.path==='/api/cloud-backup/sync'){
+      cloud={...cloud,state:'copying',message:'正在同步到网盘'};
+      return response({ok:true,cloud_backup:cloud});
+    }
+  }});
+  await settle();
+  assert.equal(app.get('cloud-backup-path').value,'H:\\时光集备份');
+  assert.equal(app.get('cloud-backup-cleanup').checked,false);
+  app.get('cloud-backup-cleanup').checked=true;
+  await app.get('cloud-backup-save').fire('click');
+  assert.equal(app.posts()[0].path,'/api/cloud-backup');
+  assert.equal(app.posts()[0].body.destination,'H:\\时光集备份');
+  assert.equal(app.posts()[0].body.cleanup_local,true);
+  await app.get('cloud-backup-sync').fire('click');
+  assert.equal(app.posts()[1].path,'/api/cloud-backup/sync');
+  assert.equal(app.get('cloud-backup-sync').disabled,true);
+});
+
+test('storage offload requires confirmation dialog and displays verified freed bytes',async()=>{
+  let value=storageState();
+  const app=createApp({handler:(call,server)=>{
+    if(call.path==='/api/state')return response({token:server.token,capabilities:[],stages:{},job:idleJob(),storage:value});
+    if(call.path==='/api/storage/action'){
+      value={...value,operation:'offload_local',finished_at:99,message:'已释放空间',
+        result:{collections_verified:3,bytes_freed:2*1024**3,backup_bytes_freed:1024**3,total_bytes_freed:3*1024**3}};
+      return response({ok:true,storage:value});
+    }
+  }});
+  await settle();
+  await app.get('storage-offload').fire('click');
+  assert.equal(app.get('storage-dialog').open,true);
+  assert.match(app.get('storage-confirm-title').textContent,/释放已备份到网盘的本地文件/);
+  await app.get('storage-cancel').fire('click');
+  assert.equal(app.posts().length,0);
+  await app.get('storage-offload').fire('click');
+  await app.get('storage-confirm').fire('click');
+  assert.equal(app.posts().length,1);
+  assert.equal(app.posts()[0].body.operation,'offload_local');
+  assert.equal(app.posts()[0].body.confirm_offload_local,true);
+  assert.match(app.get('storage-result').textContent,/3 个网盘恢复包.*3\.00 GiB/);
+});

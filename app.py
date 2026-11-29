@@ -79,7 +79,8 @@ def collector_for(handle):
     return {'x':Collector,'instagram':InstagramCollector}[platform_for(handle).name]
 
 
-TASKS = TaskService(DATA, collector_for=lambda handle: collector_for(handle), options_for=collect_options)
+TASKS = TaskService(DATA, collector_for=lambda handle: collector_for(handle), options_for=collect_options,
+                    on_backup=lambda: CLOUD.wake.set() if CLOUD else None)
 
 
 class Handler(LocalHandler):

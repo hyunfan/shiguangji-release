@@ -61,11 +61,12 @@
       <p class="hint">默认关闭。仅针对异常退出的排队任务；主动暂停和正常退出后仍需手动继续。不开启 Windows 登录自启。</p>
       <p id="guard-status" class="hint"></p>
       <div id="cloud-backup-options" hidden>
-        <label class="check-option"><input id="cloud-backup-enabled" type="checkbox">同时备份到同步或挂载目录</label>
+        <label class="check-option"><input id="cloud-backup-enabled" type="checkbox">同时备份到同步或挂载目录（如 115 网盘挂载盘）</label>
         <label for="cloud-backup-path">网盘备份文件夹</label>
-        <input id="cloud-backup-path" type="text" placeholder="专用备份文件夹的绝对路径，不限盘符和名称" autocomplete="off">
-        <button id="cloud-backup-save" class="secondary" type="button">保存网盘备份设置</button>
-        <p class="hint">支持网盘同步文件夹、挂载盘、网络共享或外接盘。上级目录须已存在，最后一级请选择专用空文件夹。已有及后续的本地备份按博主打包复制，断开后会重试，不影响采集，不联动删除已有副本。</p>
+        <input id="cloud-backup-path" type="text" placeholder="H:\时光集备份（专用备份文件夹绝对路径）" autocomplete="off">
+        <label class="check-option"><input id="cloud-backup-cleanup" type="checkbox">网盘备份校验完成后，自动删除本地媒体与备份缓存（节省电脑空间）</label>
+        <div class="actions"><button id="cloud-backup-save" class="secondary" type="button">保存网盘备份设置</button><button id="cloud-backup-sync" class="secondary" type="button">立即同步到网盘</button></div>
+        <p class="hint">支持 115 / 网盘挂载盘、同步文件夹、网络共享或外接盘（默认推荐 H:\时光集备份）。勾选自动删除本地文件后，仅在网盘恢复包读回校验通过后才释放本地媒体与缓存，帖子记录保留且浏览时自动从网盘读取。</p>
         <p id="cloud-backup-status" class="hint" role="status" aria-live="polite"></p>
         <p class="hint">“已复制并校验”表示目标目录读回通过；实际上传是否完成，请在所用网盘客户端或服务端确认。普通本地目录不会自动上传。</p>
       </div>
@@ -81,8 +82,8 @@
       <div class="actions"><button id="storage-compress" class="secondary" type="button">无损压缩历史网页</button><button id="storage-compress-pause" class="secondary" type="button" disabled>暂停压缩</button><button id="storage-preview" class="secondary" type="button">预览旧 ZIP</button><button id="storage-preview-all" class="secondary" type="button">预览全部可释放 ZIP</button></div>
       <p class="hint">新网页自动压缩。已有网页及其本地备份可一次整理，逐文件校验后替换；中断后可再次点击继续，图片与视频保持原样。</p>
       <p class="hint">先预览、再确认释放。只有仍能用本地资料重新生成的工具 ZIP 才会列入。</p>
-      <div class="actions"><button id="storage-probe" class="secondary" type="button">试读当前博主的网盘媒体</button><button id="storage-clear" class="secondary" type="button">清理试读缓存</button></div>
-      <p class="hint">从已有恢复包各选一张图片和一个视频，完整读取并核对摘要；首次需等待文件缓存完成，单文件最多 200 MB。此试读阶段保留本地原件，暂不启用纯云内容库。</p>
+      <div class="actions"><button id="storage-probe" class="secondary" type="button">试读当前博主的网盘媒体</button><button id="storage-clear" class="secondary" type="button">清理试读缓存</button><button id="storage-offload" class="secondary" type="button">释放已备份到网盘的本地文件</button></div>
+      <p class="hint">从已有恢复包各选一张图片和一个视频，完整读取并核对摘要；若选择释放已备份到网盘的本地文件，会逐个核验网盘恢复包完整性后清理本地媒体与备份缓存，保留帖子文字与在线云端读取。</p>
       <p id="storage-message" class="hint" role="status" aria-live="polite"></p><div id="storage-result" class="hint"></div>
       <button id="storage-review" class="secondary" type="button" hidden>核对清单并释放 ZIP</button>
     </details>

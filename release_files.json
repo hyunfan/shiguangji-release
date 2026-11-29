@@ -69,6 +69,7 @@
   "shiguangji/storage/backup_library.py",
   "shiguangji/storage/cloud_backup.py",
   "shiguangji/storage/cloud_media.py",
+  "shiguangji/storage/cloud_offload.py",
   "shiguangji/storage/collection_delete.py",
   "shiguangji/storage/collection_export.py",
   "shiguangji/storage/collection_lock.py",

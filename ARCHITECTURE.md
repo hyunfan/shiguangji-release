@@ -59,6 +59,7 @@
 | `shiguangji/storage/cloud_backup.py` | 以本地备份索引为持久待办队列，独立子进程向同步目录、挂载盘或外部目录追加副本；本地交付凭据、目标标识核对、超时隔离和退避重试，不将目录读回当作网盘上传完成 |
 | `shiguangji/storage/storage_policy.py` / `shiguangji/storage/storage_service.py` | 本地空间配置、后台预览和确认清理；只清理可重建的下载 ZIP，清理前重新核对清单和原文件内容 |
 | `shiguangji/storage/cloud_media.py` | 网盘试读恢复包、完整摘要验证、容量受限缓存和使用中保护；所有挂载盘操作在有超时的子进程中完成 |
+| `shiguangji/storage/cloud_offload.py` | 网盘恢复包结构与摘要核验后的本地空间释放；写入 `.cloud-offloaded.json` 防止续采重下已卸载媒体，并保护未同步合集的共享备份对象 |
 
 `shiguangji/collect/archive.py` 保留旧公共名称的导出，方便已有调用者逐步迁移。核心网络和存储模块不再反向导入采集器。`shiguangji/platforms/extractor.py` 继续导出 `original_url`（实现位于 `shiguangji/core/archive_urls.py`），已有调用者无需修改。
 
@@ -112,10 +113,10 @@ Python 测试和独立样例在 `tests/python/`；前端 DOM 行为测试在 `te
 
 Windows x64 便携包使用 `python build_portable.py` 构建；首次下载 `python-runtime.json` 固定的官方嵌入式 ZIP，核对 SHA256 后缓存到 `diagnostics/runtime-cache`。离线构建可传 `--runtime-zip 路径`。构建保留所有官方组件及许可，仅将 `python314._pth` 改为标准库、运行环境目录和应用根目录，不加载系统 PYTHONPATH、用户包或 site。运行文件放在 `python/`，与可写日志 `runtime/` 分开。根目录 `portable.json` 是来源记录和完整解压标志；缺失运行环境时启动脚本明确失败。便携包另命名为 `shiguangji-版本-windows-x64-portable.zip`，不会替换源码发布包。
 
-在 Windows 上执行 `python verify_portable.py diagnostics/releases/shiguangji-1.29.0-windows-x64-portable.zip` 进行实际启动验证。脚本先核对发布文件，再解压到临时中文带空格目录，移除 PATH 中的系统 Python，并设置无效 PYTHONHOME/PYTHONPATH。检查模块、SQLite 持久化、Windows 证书库、临时快捷方式读回、真实 HTTP 页面、包内 pythonw 后台、重复启动复用与正常停止/重启。测试只用临时数据和临时快捷方式，不注册用户桌面或协议，也不采集真实账号。此验证不等于在另一台全新电脑或 Windows 10 上实测。
+在 Windows 上执行 `python verify_portable.py diagnostics/releases/shiguangji-1.30.0-windows-x64-portable.zip` 进行实际启动验证。脚本先核对发布文件，再解压到临时中文带空格目录，移除 PATH 中的系统 Python，并设置无效 PYTHONHOME/PYTHONPATH。检查模块、SQLite 持久化、Windows 证书库、临时快捷方式读回、真实 HTTP 页面、包内 pythonw 后台、重复启动复用与正常停止/重启。测试只用临时数据和临时快捷方式，不注册用户桌面或协议，也不采集真实账号。此验证不等于在另一台全新电脑或 Windows 10 上实测。
 
 ```powershell
-python deploy_release.py diagnostics/releases/shiguangji-1.29.0.zip --target "C:\实际安装目录" --backup-root diagnostics/deploy-backups --port 8766
+python deploy_release.py diagnostics/releases/shiguangji-1.30.0.zip --target "C:\实际安装目录" --backup-root diagnostics/deploy-backups --port 8766
 ```
 
 升级时按安装目录中上一版的 `release.json` 找出新版不再包含的程序文件（仅限根目录 `.py`/`.pyw` 以及 `shiguangji/`、`static/` 下的代码与页面文件），先写入备份，待新文件全部校验通过后再删除；`collections/`、`runtime/`、`diagnostics/`、`tools/`、`python/`、FFmpeg、配置、文档和 `.cmd` 永不在清理范围内。没有 `release.json` 的老安装只按 `deploy_release.LEGACY_ROOT_MODULES`（1.28.2 及更早版本平铺在根目录的 52 个模块名）识别旧模块，且仅当新版已包含 `shiguangji/` 包时才清理。新增文件与删除的旧文件分别记入备份中 `rollback-files.json` 的 `added` 与 `removed`，升级失败时自动恢复被删除的文件。升级成功后再清理 `shiguangji/` 包内源文件已不存在的字节码（`__pycache__` 中的孤立 `.pyc` 与无源 `.pyc`，以及清空后的缓存目录）；字节码不进备份，回退只恢复源文件，Python 会重新编译，因此失败回退时不做这一步，也不影响回退能力；包外目录和用户数据不在范围内，删除失败的文件跳过。升级前检查服务归属和任务空闲；保存程序文件备份；温和停止旧后台，校验更新文件，按升级前状态恢复后台；失败时回退程序文件。不建立开机自启动，不覆盖 `collections/`。

@@ -210,6 +210,39 @@ class RecoverFlowTests(unittest.TestCase):
                 self.assertEqual(raised.exception.reason, reason)
                 self.assertFalse([name for name in self.leftover if name.endswith('.mp4')])
 
+    def test_master_playlist_falls_back_to_lower_bitrate_when_highest_variant_404s(self):
+        url = BASE + 'master.m3u8'
+        http = Transport({
+            url: MEDIA,
+            BASE + 'low.m3u8': media('s0.ts', 's1.ts'),
+            BASE + 'audio.m3u8': media('s0.ts', 's1.ts'),
+            BASE + 's0.ts': TS,
+            BASE + 's1.ts': TS,
+        })
+        result, _, _ = self.run_recover(http, urls=(url,), duration=2.0)
+        self.assertGreaterEqual(result['hls']['segments'], 2)
+        self.assertTrue(result['file'].is_file())
+        self.assertIn(BASE + 'high.m3u8', [u for _, u in http.calls])
+        self.assertIn(BASE + 'low.m3u8', [u for _, u in http.calls])
+
+    def test_wayback_prefix_fallback_discovers_m3u8_when_exact_url_has_no_captures(self):
+        stamp = '20210506070809'
+        alt = BASE + '720x1280/discovered.m3u8'
+        replay = lambda u: f'https://web.archive.org/web/{stamp}id_/{u}'
+        http = Transport({})
+        archive = Transport({
+            replay(alt): media('s0.ts'),
+            replay(BASE + '720x1280/s0.ts'): TS,
+        })
+        def cdx_side_effect(query, match_type='exact'):
+            if match_type == 'prefix':
+                return [[{'original': alt, 'timestamp': stamp, 'statuscode': '200'}]]
+            return [[]]
+        archive.cdx = Mock(side_effect=cdx_side_effect)
+        result, _, _ = self.run_recover(http, archive, urls=(BASE + 'missing.m3u8',), duration=2.0)
+        self.assertEqual(result['hls']['playlist'], alt)
+        self.assertEqual(result['hls']['scope'], 'wayback')
+
 
 if __name__ == '__main__':
     unittest.main()

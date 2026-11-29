@@ -29,6 +29,8 @@ def storage_action(env, body):
         raise ValueError('请等待采集保存结束，或暂停任务后再管理空间。')
     if body.get('operation')=='cleanup' and body.get('confirm_zip_only') is not True:
         raise ValueError('请核对 ZIP 清理清单后确认。')
+    if body.get('operation')=='offload_local' and body.get('confirm_offload_local') is not True:
+        raise ValueError('请确认释放已备份到网盘的本地文件。')
     result = env.storage_service().submit(body.get('operation'),handle=body.get('username',''),
         plan_id=body.get('plan_id',''),all_exports=body.get('all_exports') is True)
     return {'ok':True,'storage':result}, 200
@@ -41,6 +43,12 @@ def cloud_backup(env, body):
     if body['enabled']:
         env.save_settings(env.TASKS.base, {'backup_after_task': True})
     return {'ok': True, 'cloud_backup': result}, 200
+
+
+def cloud_backup_sync(env, body):
+    if env.CLOUD is None or env.TASKS.stopping.is_set():
+        raise ValueError('后台正在启动或退出，请稍后重试。')
+    return {'ok': True, 'cloud_backup': env.CLOUD.trigger_sync()}, 200
 
 
 def history_retry(env, body):
@@ -181,6 +189,7 @@ ROUTES = {
     '/api/storage/settings': storage_settings,
     '/api/storage/action': storage_action,
     '/api/cloud-backup': cloud_backup,
+    '/api/cloud-backup/sync': cloud_backup_sync,
     '/api/history/retry': history_retry,
     '/api/pause': pause,
     '/api/identity': identity,

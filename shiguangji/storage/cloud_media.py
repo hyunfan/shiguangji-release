@@ -48,6 +48,8 @@ def safe_relative(value):
 
 def descriptor(base, handle, relative):
     """Read only local manifests/receipts; reject stale backup revisions."""
+    from shiguangji.storage.cloud_backup import destination_binding
+    from shiguangji.storage.cloud_offload import offloaded_entry
     base=Path(base);handle=collection_key(handle);safe_relative(relative)
     if not relative.startswith('media/'):raise ValueError('只能读取合集中的媒体文件。')
     manifest=read_json(base/handle/'manifest.json')
@@ -55,32 +57,45 @@ def descriptor(base, handle, relative):
            if m.get('status')=='saved' and m.get('path')==relative]
     if not items:raise ValueError('清单中没有这项已保存媒体。')
     root=base.parent/(base.name+'-backups')
+    config=read_json(base/'.cloud-backup.json')
+    if not re.fullmatch('[a-f0-9]{32}',config.get('library_id','')):
+        raise ValueError('网盘位置与当前备份设置不一致。')
+    offloaded=offloaded_entry(base/handle,relative)
     index=root/(handle+'.json')
-    raw=index.read_bytes();snapshot=json.loads(raw)
-    receipt=read_json(root/'.cloud/receipts.json').get(handle,{})
-    if receipt.get('format')!='collection_zip' or receipt.get('revision')!=hashlib.sha256(raw).hexdigest():
+    sha='';size=0;destination='';bundle='';bundle_bytes=None
+    if index.is_file():
+        raw=index.read_bytes();snapshot=json.loads(raw)
+        receipt=read_json(root/'.cloud/receipts.json').get(handle,{})
+        record=snapshot.get('files',{}).get(handle+'/'+relative,{})
+        if (receipt.get('format')=='collection_zip'
+                and receipt.get('revision')==hashlib.sha256(raw).hexdigest()
+                and record):
+            sha=record.get('sha256','')
+            fingerprint=record.get('fingerprint')
+            size=fingerprint[0] if isinstance(fingerprint,list) and fingerprint else 0
+            destination=receipt.get('destination','')
+            bundle=safe_relative(receipt.get('bundle',''))
+            bundle_bytes=receipt.get('bytes')
+    if not sha and offloaded:
+        sha=offloaded['sha256'];size=offloaded['bytes']
+        destination=offloaded.get('destination','')
+        bundle=safe_relative(offloaded.get('bundle',''))
+        bundle_bytes=offloaded.get('bundle_bytes')
+    if not sha:
         raise ValueError('此合集还没有与当前本地备份一致的网盘恢复包。')
-    record=snapshot.get('files',{}).get(handle+'/'+relative,{})
-    sha=record.get('sha256','');fingerprint=record.get('fingerprint')
-    size=fingerprint[0] if isinstance(fingerprint,list) and fingerprint else 0
     if not isinstance(sha,str) or not re.fullmatch('[a-f0-9]{64}',sha) or type(size) is not int or not 0<size<=MAX_FILE_BYTES:
         raise ValueError('媒体摘要或大小无效，暂不能云端试读。')
     if any(m.get('sha256')!=sha or m.get('bytes')!=size for m in items):
         raise ValueError('媒体已经变化，需先更新备份。')
-    config=read_json(base/'.cloud-backup.json')
-    destination=receipt.get('destination','')
-    bundle=safe_relative(receipt.get('bundle',''))
     if (not Path(destination).is_absolute() or destination!=config.get('destination')
-            or not bundle.startswith('恢复包/') or not bundle.endswith('.zip')
-            or not re.fullmatch('[a-f0-9]{32}',config.get('library_id',''))):
+            or not bundle.startswith('恢复包/') or not bundle.endswith('.zip')):
         raise ValueError('网盘位置与当前备份设置不一致。')
-    from shiguangji.storage.cloud_backup import destination_binding
     bindings, _, key = destination_binding(root/'.cloud', Path(destination))
     token = bindings.get(key, {}).get('destination_id', '')
     return {'destination':destination,'bundle':bundle,'library_id':config['library_id'],
             'destination_id':token,
             'member':'objects/'+sha[:2]+'/'+sha,'sha256':sha,'bytes':size,
-            'bundle_bytes':receipt.get('bytes'), 'relative':relative,
+            'bundle_bytes':bundle_bytes, 'relative':relative,
             'mime':mimetypes.guess_type(relative)[0] or 'application/octet-stream'}
 
 

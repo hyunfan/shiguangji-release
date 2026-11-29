@@ -35,10 +35,11 @@ class TaskService(QueueCoordinator, BatchRunner, ResultFinalizer):
     result finalization live in mixins in sibling modules, and every method remains
     available (and patchable) on the service instance.
     """
-    def __init__(self, base, *, collector_for, options_for):
+    def __init__(self, base, *, collector_for, options_for, on_backup=None):
         self.base = Path(base)
         self.collector_for = collector_for
         self.options_for = options_for
+        self.on_backup = on_backup
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.stopping = threading.Event()
@@ -236,6 +237,8 @@ class TaskService(QueueCoordinator, BatchRunner, ResultFinalizer):
             result = backup_collection(self.base, handle, self.base.parent/(self.base.name+'-backups'),
                                        lambda message:self.progress(message=message))
             self.progress(backup={'state':'verified', **result}, message=f"备份校验完成：{result['files']} 个文件，本次新增复制 {result['copied']} 个。")
+            if self.on_backup:
+                self.on_backup()
         except Exception as error:
             self.task_queue().pause('backup_failed')
             self.progress(backup={'state':'failed','error':str(error)[:300]},

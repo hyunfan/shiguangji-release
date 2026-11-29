@@ -147,9 +147,18 @@ def download(h, env, path):
 
 
 def collection_files(h, env, path):
-    target = collection_file(env.TASKS.base, path[len("/collections/"):])
+    rel = path[len("/collections/"):]
+    target = collection_file(env.TASKS.base, rel)
     if target is None:
         return h.json({"error": "文件不可访问。"}, 403)
+    if not target.is_file() and "/" in rel:
+        handle_part, inner = rel.split("/", 1)
+        if inner.startswith("media/"):
+            try:
+                with env.open_media(env.TASKS.base, username(handle_part), inner) as (cached, record, _):
+                    return h.file(cached, mime=record["mime"])
+            except (OSError, ValueError, KeyError):
+                pass
     return h.file(target)
 
 

@@ -26,7 +26,8 @@
   const inputPlatform=()=>$('platform').value==='instagram'?'instagram':'x';
   const actionControls=[
     'start-button','continue-button','pause-button','repair-button','discover-button','discover-input-button',
-    'rebuild-zip','delete-button','job-resume','job-rebuild','queue-add','queue-pause','queue-resume','queue-clear'];
+    'rebuild-zip','delete-button','job-resume','job-rebuild','queue-add','queue-pause','queue-resume','queue-clear',
+    'cloud-backup-sync'];
   const responses=new Map();
   function statusBadge(element,summary){
     const icons={info:'◷',success:'✓',warning:'●',danger:'!',neutral:'—'};

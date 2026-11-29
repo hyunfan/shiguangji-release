@@ -695,6 +695,115 @@ class MediaRecoveryTests(unittest.TestCase):
             self.assertNotEqual(collector.store.rows[0]["media"][0]["status"], "saved")
             self.assertEqual(engine.stats["recovered"], 0)
 
+    def test_two_pass_priority_recovers_fast_later_posts_before_deep_archive_lookups(self):
+        slow_url = "https://video.twimg.com/ext_tw_video/111/pu/vid/640x360/missing.mp4"
+        fast_url = "https://pbs.twimg.com/media/FastPost2.jpg"
+        p1 = post_with(media_item(slow_url))
+        p1["id"] = "1000000000000000001"
+        p2 = post_with(media_item(fast_url))
+        p2["id"] = "1000000000000000002"
+        events = []
+        with tempfile.TemporaryDirectory() as folder:
+            collector = FixtureCollector(folder, p1)
+            collector.store = MemoryStore([p1, p2])
+            http = FixtureHTTP(collector.stop, {fast_url: PNG})
+            engine = RecoveryEngine(collector, http=http, discover=no_discovery, common_crawl=FixtureCC())
+            orig_archive = engine.archive_media
+            def tracked_archive(post, item):
+                events.append(("deep", post["id"]))
+                return orig_archive(post, item)
+            orig_direct = engine.direct
+            def tracked_direct(post, item, urls, *rest):
+                res = orig_direct(post, item, urls, *rest)
+                if res:
+                    events.append(("fast_saved", post["id"]))
+                return res
+            engine.archive_media = tracked_archive
+            engine.direct = tracked_direct
+            engine.run()
+            self.assertIn(("fast_saved", p2["id"]), events)
+            self.assertIn(("deep", p1["id"]), events)
+            self.assertLess(events.index(("fast_saved", p2["id"])), events.index(("deep", p1["id"])))
+
+    def test_sibling_video_variant_reuses_saved_mp4_and_deduplicates_deep_queries_per_video(self):
+        low = "https://video.twimg.com/ext_tw_video/999/pu/vid/320x180/a.mp4"
+        high = "https://video.twimg.com/ext_tw_video/999/pu/vid/1280x720/b.mp4"
+        with tempfile.TemporaryDirectory() as folder:
+            media_dir = Path(folder) / "media"
+            media_dir.mkdir()
+            saved_file = media_dir / "existing.mp4"
+            saved_file.write_bytes(VIDEO)
+            m_saved = media_item(low)
+            m_unsaved = media_item(high)
+            post_one = post_with(m_saved)
+            post_one["media"][0].update(status="saved", path="media/existing.mp4", bytes=len(VIDEO), sha256=hashlib.sha256(VIDEO).hexdigest())
+            post_one["media"].append(m_unsaved)
+            collector = FixtureCollector(folder, post_one)
+            http = FixtureHTTP(collector.stop)
+            engine = RecoveryEngine(collector, http=http, discover=no_discovery, common_crawl=FixtureCC())
+            engine.run()
+            updated = collector.store.rows[0]["media"][1]
+            self.assertEqual(updated["status"], "saved")
+            self.assertTrue(updated.get("reused_variant"))
+            self.assertEqual(http.urls, [])
+
+        # When both bitrates are unsaved, Common Crawl and archived metadata run only once for video 999.
+        with tempfile.TemporaryDirectory() as folder:
+            post_two = post_with(media_item(low))
+            post_two["media"].append(media_item(high))
+            collector = FixtureCollector(folder, post_two)
+            cc = FixtureCC()
+            hist = Mock()
+            hist.discover.return_value = []
+            hist.last_report = [{"source": "wayback_status", "status": "not_found"}]
+            engine = RecoveryEngine(collector, http=FixtureHTTP(collector.stop), discover=no_discovery,
+                                    common_crawl=cc, archived_sources=hist)
+            engine.run()
+            self.assertEqual(cc.calls, 1)
+            self.assertEqual(hist.discover.call_count, 1)
+
+    def test_pbs_image_prunes_dead_format_after_two_404s_and_supports_webp_and_photo_discovery(self):
+        variants = image_variants(media_item("https://pbs.twimg.com/media/Abc123?format=webp&name=small"))
+        self.assertIn("https://pbs.twimg.com/media/Abc123?format=webp&name=orig", variants)
+        self.assertTrue(related(media_item("https://pbs.twimg.com/media/Abc123.jpg"),
+                                media_item("https://pbs.twimg.com/media/Abc123?format=webp&name=large")))
+        dead_img = "https://pbs.twimg.com/media/DeadPhoto.jpg"
+        alt_webp = "https://pbs.twimg.com/media/DeadPhoto?format=webp&name=orig"
+        discovered = media_item(alt_webp)
+        discovered["evidence_url"] = "https://cdn.syndication.twimg.com/tweet-result?id=" + PID
+        def discover(p, *args, **kwargs):
+            p["source_checks"] = {"syndication": {"status": "found", "evidence_url": discovered["evidence_url"]}}
+            return [discovered]
+        with tempfile.TemporaryDirectory() as folder:
+            collector = FixtureCollector(folder, post_with(media_item(dead_img)))
+            http = FixtureHTTP(collector.stop, {alt_webp: PNG})
+            engine = RecoveryEngine(collector, http=http, discover=discover, common_crawl=FixtureCC())
+            engine.run()
+            jpg_probes = [u for u in http.urls if "format=jpg" in u or u.endswith(".jpg") or ":orig" in u or ":large" in u]
+            self.assertLessEqual(len(jpg_probes), 3)
+            self.assertEqual(collector.store.rows[0]["media"][0]["status"], "saved")
+
+    def test_secondary_mirror_unavailable_does_not_defeat_syndication_not_found_cache(self):
+        from shiguangji.collect.post_recovery import recent_check
+        from shiguangji.core.archive_support import now
+        stamp = now()
+        def discover(p, *args, **kwargs):
+            p["source_checks"] = {
+                "syndication": {"status": "not_found", "checked_at": stamp},
+                "fxtwitter": {"status": "not_found", "checked_at": stamp},
+                "vxtwitter": {"status": "unavailable", "reason": "metadata_not_json", "checked_at": stamp},
+            }
+            return []
+        with tempfile.TemporaryDirectory() as folder:
+            collector = FixtureCollector(folder, post_with())
+            engine = RecoveryEngine(collector, http=FixtureHTTP(collector.stop), discover=discover, common_crawl=FixtureCC())
+            engine.run()
+            post = collector.store.rows[0]
+            post["public_text_checked_at"] = stamp
+            self.assertNotEqual(post["media"][0].get("recovery_error_kind"), "network")
+            self.assertTrue(engine.check_cached(post, post["media"][0]))
+            self.assertTrue(recent_check(post))
+
 
 if __name__ == "__main__":
     unittest.main()

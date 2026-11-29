@@ -123,7 +123,8 @@ class SourceClient(CancellableClient):
             self.last = time.monotonic();self.requests += 1
             try:
                 sent=True
-                response = self.opener.open(Request(url, headers={'User-Agent':'X-Wayback-Library/1.9 (personal media recovery)','Accept-Encoding':'identity',**supplied}), timeout=self.budget.timeout(20) if self.budget else 20)
+                default_timeout = 35 if host in {'index.commoncrawl.org', 'data.commoncrawl.org'} else 20
+                response = self.opener.open(Request(url, headers={'User-Agent':'X-Wayback-Library/1.9 (personal media recovery)','Accept-Encoding':'identity',**supplied}), timeout=self.budget.timeout(default_timeout) if self.budget else default_timeout)
                 try:
                     validate_source_redirect(url, response.url)
                 except Exception:
@@ -145,7 +146,8 @@ class SourceClient(CancellableClient):
                 if self.retry_policy:self.retry_policy.failure(url,status,pause)
                 if transient:
                     self.failures[host] = self.failures.get(host,0)+1
-                    if self.failures[host] >= 3:self.blocked.add(host)
+                    threshold = 5 if host == 'index.commoncrawl.org' else 3
+                    if self.failures[host] >= threshold:self.blocked.add(host)
                 else:
                     # A definite HTTP answer proves the host is reachable. In
                     # particular, CDX uses 404 for an ordinary empty result.

@@ -21,10 +21,12 @@ from shiguangji.core.archive_support import (DATA, HOSTS,
 # Compatibility re-exports: callers and tests import these from this module.
 from shiguangji.core.archive_support import INDEX_POLICY_VERSION, write_json  # noqa: F401
 from shiguangji.core.core_errors import Cancelled, ArchiveError, failure_kind
-from shiguangji.sources.archive_http import Client, corrupt_page, media_search_prefix
+from shiguangji.sources.archive_http import Client, corrupt_page, media_search_prefix, video_search_prefix
 from shiguangji.sources.archive_http import archive_only, decode_page, parse_cdx, validate_replay_target  # noqa: F401
 from shiguangji.media.media_files import saved_file_valid
 from shiguangji.media.media_files import media_extension  # noqa: F401
+from shiguangji.media.media_inventory import video_identity
+from shiguangji.storage.cloud_offload import cloud_offloaded_valid
 from shiguangji.storage.collection_store import Store
 from shiguangji.sources.retry_policy import RetryPolicy
 from shiguangji.storage.storage_guard import StorageLow, require_space, rotate_log
@@ -86,7 +88,7 @@ class Collector:
             self.alias_search_pending = False
             self.resource_captures = set()
             self.neighbor_handles = set()
-            self.original_paths = {m.get('path') for p in self.store.posts() for m in p['media'] if self.saved_file_valid(m)}
+            self.original_paths = {m.get('path') for p in self.store.posts() for m in p['media'] if self.media_saved(m)}
             if self.options.get('mode') not in {'repair', 'rescue'}:
                 posts = self.store.posts()
                 captures = self.store.db.execute('SELECT COUNT(*) FROM captures').fetchone()[0]
@@ -411,15 +413,16 @@ class Collector:
         saved = {}
         for p in self.store.posts():
             for m in p["media"]:
-                if self.saved_file_valid(m):
+                if self.media_saved(m):
                     saved[m["key"]] = m
         posts = self.ordered_posts('media')
         self.run_info["cached_missing"] = sum(self.cached(p, m) for p in posts for m in p["media"] if m["key"] not in saved)
         if self.run_info["cached_missing"]:
             self.log(f"复用 24 小时内的空索引检查：{self.run_info['cached_missing']} 项暂不重复请求；可勾选“重新检查暂无存档项”立即复查。")
-        pending_posts = [p for p in posts if any(not self.saved_file_valid(m) and not self.cached(p, m) for m in p["media"])]
+        pending_posts = [p for p in posts if any(not self.media_saved(m) and not self.cached(p, m) for m in p["media"])]
         self.progress(completed=0, total=len(pending_posts))
         failed_cache = {}
+        cdx_cache = {}
         for number, p in enumerate(pending_posts, 1):
             self.client.check()
             self.visit_post('media', p)
@@ -430,6 +433,8 @@ class Collector:
                 self.client.check()
                 if m["key"] in saved:
                     m.update(saved[m["key"]])
+                    continue
+                if self._reuse_saved_sibling_video(p, m):
                     continue
                 if self.cached(p, m):
                     continue
@@ -444,14 +449,44 @@ class Collector:
                     ts = m.get("hint_timestamp") or next((c["timestamp"] for c in p["captures"]), "*")
                     m["archive_url"] = replay(ts, m["urls"][0], raw=False)
                     continue
-                self.download_media_item(p, m, saved, failed_cache, max_bytes)
+                self.download_media_item(p, m, saved, failed_cache, max_bytes, cdx_cache)
                 self.store.save_post(p)
             self.store.save_post(p)
             self.progress(completed=number, total=len(pending_posts))
             self.checkpoint("running")
         self.progress(completed=len(pending_posts), total=len(pending_posts))
-    def download_media_item(self, p, m, saved, failed_cache, max_bytes):
-        """Try exact replays, then other indexed sizes of the same media; record the outcome on m."""
+    def _reuse_saved_sibling_video(self, p, m):
+        if m.get("kind") not in {"video", "hls"} or self.media_saved(m):
+            return False
+        ident, conflict = video_identity(m)
+        if not ident or conflict:
+            return False
+        for other in p.get("media", []):
+            if other is not m and other.get("kind") == "video" and video_identity(other) == (ident, False) and self.media_saved(other):
+                m.update({k: other[k] for k in ("path", "bytes", "sha256", "archive_url", "source") if k in other})
+                m.update(kind="video", status="saved", error="", error_kind="", reused_variant=True)
+                return True
+        return False
+    @staticmethod
+    def _same_asset(target, candidate):
+        if not candidate or candidate.get("kind") == "hls":
+            return False
+        if candidate["key"] == target["key"]:
+            return True
+        if target.get("kind") == candidate.get("kind") == "image" and target["key"].startswith("pbs.twimg.com/"):
+            stem = lambda k: re.sub(r"\.(?:jpg|jpeg|png|gif|webp|avif)$", "", k, flags=re.I)
+            return stem(target["key"]) == stem(candidate["key"])
+        if target.get("kind") == candidate.get("kind") == "video":
+            ident, conflict = video_identity(target)
+            return bool(ident and not conflict and video_identity(candidate) == (ident, False))
+        return False
+    @staticmethod
+    def _variant_rank(record):
+        size = re.search(r"/(\d{2,5})x(\d{2,5})/", record.get("original", ""))
+        pixels = int(size[1]) * int(size[2]) if size else 0
+        return (pixels, record.get("timestamp", ""))
+    def download_media_item(self, p, m, saved, failed_cache, max_bytes, cdx_cache=None):
+        """Try exact replays, then other indexed sizes/formats of the same asset; record the outcome on m."""
         timestamps = sorted({c["timestamp"] for c in p["captures"]}, reverse=True)
         if m.get("hint_timestamp"):
             timestamps = list(dict.fromkeys([m["hint_timestamp"]] + timestamps))
@@ -461,25 +496,36 @@ class Collector:
         indexed = None
         success = any(attempt(candidate) for candidate in candidates)
         if not success:
-            # A CDN resource may only be captured in a different size or much later.
-            success, indexed = self.download_indexed_variant(m, attempt)
+            # A CDN resource may only be captured in a different size, image format or video bitrate.
+            success, indexed = self.download_indexed_variant(m, attempt, cdx_cache)
         if not success:
             self.record_media_failure(p, m, timestamps, attempt.failures, indexed, failed_cache)
-    def download_indexed_variant(self, m, attempt):
+    def download_indexed_variant(self, m, attempt, cdx_cache=None):
         """Return (saved, indexed); indexed is None when the index itself could not be read."""
-        prefix = media_search_prefix(m)
+        prefixes = list(dict.fromkeys(filter(None, [media_search_prefix(m), video_search_prefix(m)])))
         indexed = False
-        try:
-            for records in self.client.cdx(prefix, "prefix"):
-                for r in records:
-                    variant = media_item(r["original"])
-                    if variant and variant["key"] == m["key"]:
-                        indexed = True
+        for prefix in prefixes:
+            try:
+                if cdx_cache is not None and prefix in cdx_cache:
+                    rows = cdx_cache[prefix]
+                else:
+                    rows = []
+                    for records in self.client.cdx(prefix, "prefix"):
+                        rows.extend(records)
+                        if len(rows) >= 200:
+                            break
+                    if cdx_cache is not None:
+                        cdx_cache[prefix] = rows
+                matched = [r for r in rows if self._same_asset(m, media_item(r["original"]))]
+                if matched:
+                    indexed = True
+                    ordered = sorted(matched, key=self._variant_rank, reverse=True) if m.get("kind") == "video" else list(reversed(matched))
+                    for r in ordered[:6]:
                         if attempt(replay(r["timestamp"], r["original"])):
                             return True, indexed
-        except ArchiveError as e:
-            attempt.failures.append((failure_kind(e), str(e)))
-            return False, None
+            except ArchiveError as e:
+                attempt.failures.append((failure_kind(e), str(e)))
+                return False, None
         return False, indexed
     def record_media_failure(self, p, m, timestamps, failures, indexed, failed_cache):
         failure, reason = failures[-1] if failures else ('not_found', "没有找到可下载的媒体存档。")
@@ -494,6 +540,8 @@ class Collector:
         failed_cache[m["key"]] = {k: m[k] for k in ("status", "path", "error", "error_kind", "checked_at", "archive_url")}
     def saved_file_valid(self, m):
         return saved_file_valid(self.folder, m, self.client.check)
+    def media_saved(self, m):
+        return self.saved_file_valid(m) or cloud_offloaded_valid(self.folder, m)
     def cached(self, p, m):
         return missing_cache_valid(p, m, self.options.get("force_recheck", False))
     def discover_video_files(self, p):
@@ -509,7 +557,7 @@ class Collector:
                 if match:
                     prefixes.add(f"video.twimg.com/tweet_video/{match[1]}.mp4")
         for prefix in prefixes:
-            if any(m['kind']=='video' and m['key'].startswith(prefix) and self.saved_file_valid(m) for m in p['media']):
+            if any(m['kind']=='video' and m['key'].startswith(prefix) and self.media_saved(m) for m in p['media']):
                 continue
             if any(not m.get("reference_only") and m["kind"] in {"video", "hls"} and m["key"].startswith(prefix) for m in p["media"]):
                 continue

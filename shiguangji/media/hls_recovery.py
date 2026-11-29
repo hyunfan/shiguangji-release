@@ -81,8 +81,9 @@ def _parse_playlist(raw, url):
     if pending is not None or (variants and segments):
         raise ArchiveError('HLS 播放列表结构不完整。',reason='invalid_media')
     if variants:
-        best=max(variants,key=lambda row:row['bandwidth'])
-        return {'variants':[best['url']]+([audio[best['audio']]] if best['audio'] in audio else [])}
+        ranked=[[row['url']]+([audio[row['audio']]] if row['audio'] in audio else [])
+                for row in sorted(variants,key=lambda row:row['bandwidth'],reverse=True)]
+        return {'variants':ranked[0],'variants_ranked':ranked}
     if '#EXT-X-ENDLIST' not in lines or not segments or len(segments)>2000 or duration is not None:
         raise ArchiveError('HLS 不是完整点播列表或分片数超限。',reason='hls_unsupported')
     return {'segments':segments,'initial':initial,'duration':sum(t for _,t in segments)}
@@ -175,46 +176,79 @@ class _SegmentCache:
 
 
 def _select_playlist(collector, cache, urls, anchor):
-    """Try the current public original first, then exact archived playlists."""
+    """Try the current public original first, then exact or same-asset archived playlists."""
     attempts=[(u,'') for u in urls[:3]]
     last=None;selected=None
     for url,stamp in attempts:
         try:selected=(url,stamp,parse_playlist(cache.fetch(url,1024**2,stamp)[0],url));break
         except ArchiveError as error:last=error
     if selected is None:
+        exact_rows=[]
         for records in collector.client.cdx(anchor):
-            for row in records[:3]:
+            exact_rows=list(records[:3])
+            for row in exact_rows:
                 try:selected=(anchor,row['timestamp'],parse_playlist(cache.fetch(anchor,1024**2,row['timestamp'])[0],anchor));break
                 except ArchiveError as error:last=error
             break
+        if selected is None and not exact_rows:
+            kind,vid=asset(anchor)
+            prefix=f'video.twimg.com/{kind}/{vid}/'
+            try:
+                pages=collector.client.cdx(prefix,'prefix')
+            except TypeError:
+                pages=()
+            candidates=[]
+            for records in pages:
+                for row in records:
+                    orig=row.get('original','')
+                    if '.m3u8' in urlsplit(orig).path:
+                        try:
+                            if asset(orig if orig.startswith('https://') else 'https://'+orig.lstrip('/'))==(kind,vid):
+                                candidates.append(row)
+                        except ArchiveError:
+                            continue
+                if len(candidates)>=6:break
+            for row in sorted(candidates,key=lambda r:r.get('timestamp',''),reverse=True)[:3]:
+                orig=row['original']
+                target=orig if orig.startswith('https://') else 'https://'+orig.removeprefix('http://').lstrip('/')
+                try:selected=(target,row['timestamp'],parse_playlist(cache.fetch(target,1024**2,row['timestamp'])[0],target));break
+                except ArchiveError as error:last=error
     if selected is None:raise last or ArchiveError('没有可读取的 HLS 存档。')
     return selected
 
 
 def _write_tracks(collector, cache, url, stamp, playlist, cap):
     """Fetch every track's segments into the cache and write local-only playlists."""
-    total=0;sources=[];local_playlists=[];expected=0
-    tracks=playlist.get('variants',[url])
-    for track_index,track in enumerate(tracks):
-        plan=playlist if track==url and 'segments' in playlist else parse_playlist(cache.fetch(track,1024**2,stamp)[0],track)
-        if 'segments' not in plan:raise ArchiveError('HLS 嵌套层级超限。',reason='hls_unsupported')
-        expected=max(expected,plan['duration'])
-        lines=['#EXTM3U','#EXT-X-VERSION:7','#EXT-X-TARGETDURATION:600','#EXT-X-MEDIA-SEQUENCE:0']
-        if plan['initial']:
-            data,actual=cache.fetch(plan['initial'],min(16*1024**2,cap-total),stamp);total+=len(data);sources.append(actual)
-            name=f'init-{track_index}.mp4';atomic_write_bytes(cache.folder/name,data);lines.append(f'#EXT-X-MAP:URI="{name}"')
-        for index,(segment,duration) in enumerate(plan['segments']):
-            collector.client.check()
-            data,actual=cache.fetch(segment,min(64*1024**2,cap-total),stamp)
-            total+=len(data);sources.append(actual)
-            if total>cap:raise ArchiveError('视频总大小超过限制。',reason='too_large')
-            name=f'part-{track_index}-{index}.'+('m4s' if plan['initial'] else 'ts')
-            atomic_write_bytes(cache.folder/name,data)
-            lines.extend([f'#EXTINF:{duration},',name])
-            collector.log(f'HLS 已读取分片 {index+1}/{len(plan["segments"])}')
-        lines.append('#EXT-X-ENDLIST')
-        local=cache.folder/f'track-{track_index}.m3u8';atomic_write_text(local,'\n'.join(lines)+'\n');local_playlists.append(local)
-    return total,sources,local_playlists,expected
+    candidates=playlist.get('variants_ranked') or [playlist.get('variants',[url])]
+    last_error=None
+    for tracks in candidates:
+        try:
+            total=0;sources=[];local_playlists=[];expected=0
+            for track_index,track in enumerate(tracks):
+                plan=playlist if track==url and 'segments' in playlist else parse_playlist(cache.fetch(track,1024**2,stamp)[0],track)
+                if 'segments' not in plan:raise ArchiveError('HLS 嵌套层级超限。',reason='hls_unsupported')
+                expected=max(expected,plan['duration'])
+                lines=['#EXTM3U','#EXT-X-VERSION:7','#EXT-X-TARGETDURATION:600','#EXT-X-MEDIA-SEQUENCE:0']
+                if plan['initial']:
+                    data,actual=cache.fetch(plan['initial'],min(16*1024**2,cap-total),stamp);total+=len(data);sources.append(actual)
+                    name=f'init-{track_index}.mp4';atomic_write_bytes(cache.folder/name,data);lines.append(f'#EXT-X-MAP:URI="{name}"')
+                for index,(segment,duration) in enumerate(plan['segments']):
+                    collector.client.check()
+                    data,actual=cache.fetch(segment,min(64*1024**2,cap-total),stamp)
+                    total+=len(data);sources.append(actual)
+                    if total>cap:raise ArchiveError('视频总大小超过限制。',reason='too_large')
+                    name=f'part-{track_index}-{index}.'+('m4s' if plan['initial'] else 'ts')
+                    atomic_write_bytes(cache.folder/name,data)
+                    lines.extend([f'#EXTINF:{duration},',name])
+                    collector.log(f'HLS 已读取分片 {index+1}/{len(plan["segments"])}')
+                lines.append('#EXT-X-ENDLIST')
+                local=cache.folder/f'track-{track_index}.m3u8';atomic_write_text(local,'\n'.join(lines)+'\n');local_playlists.append(local)
+            return total,sources,local_playlists,expected
+        except ArchiveError as error:
+            last_error=error
+            if error.reason in {'too_large','hls_unsupported'} and len(candidates)==1:
+                raise
+    raise last_error
 
 
 def _merge_and_publish(collector, ffmpeg, ffprobe, local_playlists, expected, destination, total):

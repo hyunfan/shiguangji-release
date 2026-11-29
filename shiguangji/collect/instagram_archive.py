@@ -10,6 +10,7 @@ from shiguangji.core.core_errors import ArchiveError, Cancelled, failure_kind
 from shiguangji.core.archive_support import replay, now
 from shiguangji.storage.collection_export import export_collection
 from shiguangji.media.media_files import saved_file_valid
+from shiguangji.storage.cloud_offload import cloud_offloaded_valid
 from shiguangji.storage import compressed_files as raw_files
 from shiguangji.storage.collection_lock import CollectionBusy, collection_lock
 from shiguangji.collect.run_budget import RunBudget, RunLimit
@@ -157,7 +158,7 @@ class InstagramCollector:
             for m in p['media']:
                 self.client.check()
                 if m['status']=='saved':
-                    if saved_file_valid(self.folder,m,self.client.check):continue
+                    if saved_file_valid(self.folder,m,self.client.check) or cloud_offloaded_valid(self.folder,m):continue
                     m.update(status='pending',path='')
                 if m['kind']=='hls':
                     m.update(status='link_only',error_kind='unsupported_hls',error='保留视频分片入口，尚不拼接分片。')

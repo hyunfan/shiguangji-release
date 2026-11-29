@@ -38,7 +38,7 @@ class StorageService:
                     self.compression_stop.set()
                     self.state['message']='正在暂停压缩，等待当前文件完成校验。已完成的结果会保留。'
             return self.snapshot()
-        if operation not in {'preview','cleanup','probe','clear_cache','compress'}:raise ValueError('未知空间操作。')
+        if operation not in {'preview','cleanup','probe','clear_cache','compress','offload_local'}:raise ValueError('未知空间操作。')
         if operation=='probe':handle=collection_key(handle)
         with self.lock:
             if self.state['running']:raise ValueError('空间任务正在处理，请等待当前操作结束。')
@@ -60,6 +60,18 @@ class StorageService:
                     elif operation=='clear_cache':
                         remaining=trim_cache(self.base,limit=0)
                         result={'remaining_bytes':remaining};message='已清理未使用的媒体缓存；正在播放的缓存保留。'
+                    elif operation=='offload_local':
+                        from shiguangji.storage.cloud_backup import backup_root, config
+                        from shiguangji.storage.cloud_offload import offload_synced_library
+                        cfg=config(self.base)
+                        if not cfg.get('destination') or not cfg.get('library_id'):
+                            raise ValueError('请先配置并完成网盘备份（如 H:\\时光集备份），再释放本地文件。')
+                        result=offload_synced_library(self.base,cfg['destination'],cfg['library_id'],
+                                                      backup_root(self.base)/'.cloud',
+                                                      pulse=lambda message='',**_:self.report(message) if message else None)
+                        freed_gib=result['total_bytes_freed']/(1024**3)
+                        message=(f"已核验 {result['collections_verified']} 个网盘恢复包，释放本地空间 {freed_gib:.2f} GiB；"
+                                 "帖子记录、数据库保留，浏览时自动从网盘读取。")
                     else:
                         result=self.probe(handle)
                         verified=sum(item['verified'] for item in result['files'])
