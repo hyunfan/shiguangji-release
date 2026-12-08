@@ -1,4 +1,4 @@
-时光集 1.30.0 · Windows 便携版使用说明
+时光集 1.31.0 · Windows 便携版使用说明
 
 一、发给别人
 发送文件名含 windows-x64-portable 的原始 ZIP 包即可。

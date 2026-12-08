@@ -64,17 +64,19 @@ def identity(h, env, path):
 def collection_entry(env, folder):
     tasks = env.TASKS
     m = read_summary(folder)
-    busy = tasks.collection_active(m['username'], username(m['username']))
-    m['identity'] = env.identity_snapshot(tasks.base, username(m['username']))
+    key = username(m['username'])
+    busy = tasks.collection_active(m['username'], key)
+    ident = env.identity_snapshot(tasks.base, key)
+    m['identity'] = ident
     entry_summary = tasks.reconcile_summary(collection_summary(m, tasks.job, busy))
-    if m["status"] == "running" and not tasks.collection_active(m['username'], username(m['username'])):
+    if m["status"] == "running" and not busy:
         m["status"] = "paused"
-    entry = {k: m[k] for k in ("username", "status", "updated_at", "counts")}
-    identity = m['identity']
-    entry['identity'] = {k: identity[k] for k in ('status', 'user_id', 'aliases', 'search')}
-    entry['task_summary'] = entry_summary
-    entry.update(account_info(m['username']))
-    return entry
+    return {
+        **account_info(m['username']),
+        **{k: m[k] for k in ("username", "status", "updated_at", "counts")},
+        'identity': {k: ident[k] for k in ('status', 'user_id', 'aliases', 'search')},
+        'task_summary': entry_summary,
+    }
 
 
 def collections(h, env, path):
@@ -130,7 +132,7 @@ def collection(h, env, path):
         return h.not_modified(etag)
     if interrupted:
         m["status"] = "paused"
-    m.update(zip_ready=ready, zip_on_demand=storage_settings(tasks.base)['zip_on_demand'], offline_ready=offline_ready, collecting=running, interrupted=interrupted, identity=identity, task_summary=outcome)
+    m.update(zip_ready=ready, zip_on_demand=zip_on_demand, offline_ready=offline_ready, collecting=running, interrupted=interrupted, identity=identity, task_summary=outcome)
     return h.json(m, etag=etag)
 
 

@@ -6,16 +6,15 @@ this module never creates a connection or writes collection files itself.
 """
 from __future__ import annotations
 
-import gzip
 import hashlib
-import io
 import json
 import re
-import zlib
 from datetime import datetime
 from urllib.parse import urlencode, urlsplit
 
-from shiguangji.platforms.extractor import media_item
+from shiguangji.media.media_files import media_valid as _media_valid
+from shiguangji.platforms.extractor import image_stem, media_item, video_prefix
+from shiguangji.sources.cancellation import inflate_bounded
 
 COLLECTIONS_URL = "https://index.commoncrawl.org/collinfo.json"
 INDEX_LIMIT = 512 * 1024
@@ -24,6 +23,7 @@ RECORD_LIMIT = 64 * 1024 * 1024
 RESULTS_PER_INDEX = 20
 WARC_ATTEMPTS = 6
 SCAN_VERSION = 2
+_CC_ID_RE = re.compile(r"CC-MAIN-\d{4}-\d{2}")
 
 
 class CommonCrawlError(ValueError):
@@ -31,51 +31,31 @@ class CommonCrawlError(ValueError):
 
 
 def _inflate(data, limit, encoding="gzip"):
-    if encoding == "gzip":
-        try:
-            with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
-                out = stream.read(limit + 1)
-        except (OSError, EOFError, zlib.error) as error:
-            raise CommonCrawlError("Common Crawl 压缩记录损坏或不完整。") from error
-    else:
-        out = None
-        for window in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
-            try:
-                inflater = zlib.decompressobj(window)
-                candidate = inflater.decompress(data, limit + 1)
-                if len(candidate) > limit or inflater.unconsumed_tail:
-                    raise CommonCrawlError("Common Crawl 解压后的内容超过大小限制。")
-                if not inflater.eof or inflater.unused_data:
-                    raise CommonCrawlError("Common Crawl HTTP 压缩内容不完整。")
-                out = candidate
-                break
-            except zlib.error:
-                continue
-        if out is None:
-            raise CommonCrawlError("Common Crawl HTTP 压缩内容无法解码。")
-    if len(out) > limit:
-        raise CommonCrawlError("Common Crawl 解压后的内容超过大小限制。")
-    return out
+    return inflate_bounded(
+        data, limit, encoding, error_cls=CommonCrawlError, check_unused=True,
+        corrupt="Common Crawl 压缩记录损坏或不完整。",
+        too_large="Common Crawl 解压后的内容超过大小限制。",
+        incomplete="Common Crawl HTTP 压缩内容不完整。",
+        bad_deflate="Common Crawl HTTP 压缩内容无法解码。",
+    )
 
 
 def _headers(data):
-    split = data.find(b"\r\n\r\n", 0, HEADER_LIMIT + 4)
-    delimiter = 4
+    split, delimiter = data.find(b"\r\n\r\n", 0, HEADER_LIMIT + 4), 4
     if split < 0:
-        split = data.find(b"\n\n", 0, HEADER_LIMIT + 2)
-        delimiter = 2
+        split, delimiter = data.find(b"\n\n", 0, HEADER_LIMIT + 2), 2
     if split < 0 or split > HEADER_LIMIT:
         raise CommonCrawlError("Common Crawl 记录头缺失或过长。")
     lines = data[:split].decode("latin-1").splitlines()
     if not lines:
         raise CommonCrawlError("Common Crawl 记录头为空。")
-    headers = {}
+    headers, critical = {}, {"content-length", "transfer-encoding", "content-encoding", "warc-target-uri", "warc-type"}
     for line in lines[1:]:
         if ":" not in line or line.startswith((" ", "\t")):
             raise CommonCrawlError("Common Crawl 记录头格式无效。")
-        key, value = line.split(":", 1)
-        key, value = key.strip().lower(), value.strip()
-        if key in headers and key in {"content-length", "transfer-encoding", "content-encoding", "warc-target-uri", "warc-type"}:
+        key, value = (part.strip() for part in line.split(":", 1))
+        key = key.lower()
+        if key in headers and key in critical:
             raise CommonCrawlError("Common Crawl 记录包含冲突的关键头字段。")
         headers[key] = value
     return lines[0], headers, data[split + delimiter:]
@@ -99,8 +79,7 @@ def _unchunk(data, limit):
         token = data[position:end].split(b";", 1)[0]
         if not re.fullmatch(rb"[0-9a-fA-F]{1,16}", token):
             raise CommonCrawlError("Common Crawl 分块长度无效。")
-        size = int(token, 16)
-        position = end + 2
+        size, position = int(token, 16), end + 2
         if size == 0:
             trailer = data[position:]
             if trailer == b"\r\n" or (len(trailer) <= HEADER_LIMIT and trailer.endswith(b"\r\n\r\n")):
@@ -114,28 +93,22 @@ def _unchunk(data, limit):
     raise CommonCrawlError("Common Crawl 分块响应缺少结束标记。")
 
 
-from shiguangji.media.media_files import media_valid as _media_valid
-
-
 def _reference_prefix(item, post):
     prefix = str(item.get("key", ""))
     match = re.fullmatch(r"video\.twimg\.com/(ext_tw_video|amplify_video)/(\d+)/", prefix)
     gif = re.fullmatch(r"video\.twimg\.com/tweet_video/([\w-]+)\.mp4", prefix)
     if not item.get("reference_only") or not (match or gif):
         return ""
-    # A saved prefix alone is insufficient: require its thumbnail or video URL
-    # in this post, preventing a broad CDN query from asserting ownership.
     for related in post.get("media", []):
         if related.get("reference_only"):
             continue
         for url in related.get("urls", []):
-            associated = media_item(url)
-            if not associated:
+            if not (associated := media_item(url)):
                 continue
             key = associated["key"]
             if match and (key.startswith(f"pbs.twimg.com/{match[1]}_thumb/{match[2]}/") or key.startswith(prefix)):
                 return prefix
-            if gif and (re.fullmatch(r"pbs\.twimg\.com/tweet_video_thumb/" + re.escape(gif[1]) + r"\.(?:jpg|jpeg|png|gif|webp|avif)", key) or key == prefix):
+            if gif and (image_stem(key) == f"pbs.twimg.com/tweet_video_thumb/{gif[1]}" or key == prefix):
                 return prefix
     return ""
 
@@ -144,38 +117,35 @@ def _scope(item, post):
     if item.get("reference_only"):
         prefix = _reference_prefix(item, post)
         return (prefix, "prefix" if prefix.endswith("/") else "exact") if prefix else ("", "")
-    if item.get("kind") not in {"image", "video"}:
+    if item.get("kind") not in {"image", "video"} or not any(p.get("key") == item.get("key") for p in post.get("media", [])):
         return "", ""
     for url in item.get("urls", []):
         normalized = media_item(url)
-        if normalized and normalized["key"] == item.get("key"):
-            if not any(p.get("key") == item["key"] for p in post.get("media", [])):
-                return "", ""
-            u = urlsplit(url)
-            if u.hostname == "pbs.twimg.com":
-                path = re.sub(r":(?:orig|large|medium|small|thumb)$", "", u.path)
-                path = re.sub(r"\.(jpg|jpeg|png|gif|webp|avif)$", "", path, flags=re.I)
-                return u.hostname + path, "prefix"
-            movie = re.match(r"^/(ext_tw_video|amplify_video)/(\d+)/", u.path)
-            if u.hostname == "video.twimg.com" and movie and item["kind"] == "video":
-                return f"video.twimg.com/{movie[1]}/{movie[2]}/", "prefix"
-            return normalized["key"], "exact"
+        if not normalized or normalized["key"] != item.get("key"):
+            continue
+        u = urlsplit(url)
+        if u.hostname == "pbs.twimg.com":
+            return u.hostname + image_stem(re.sub(r":(?:orig|large|medium|small|thumb)$", "", u.path)), "prefix"
+        if item["kind"] == "video" and (prefix := video_prefix(normalized["key"])):
+            return prefix, "prefix"
+        return normalized["key"], "exact"
     return "", ""
 
 
 def _matches(url, item, prefix):
     candidate = media_item(url)
-    if not candidate:
+    if not candidate or candidate["kind"] != item.get("kind"):
         return False
     if item.get("kind") == "video":
-        return candidate["kind"] == "video" and (candidate["key"].startswith(prefix) if prefix.endswith("/") else candidate["key"] == prefix)
-    if item.get("kind") == candidate["kind"] == "image" and prefix.startswith("pbs.twimg.com/"):
-        return re.sub(r"\.(?:jpg|jpeg|png|gif|webp|avif)$", "", candidate["key"], flags=re.I) == prefix
-    return candidate["key"] == item.get("key") and candidate["kind"] == item.get("kind")
+        return candidate["key"].startswith(prefix) if prefix.endswith("/") else candidate["key"] == prefix
+    if item.get("kind") == "image" and prefix.startswith("pbs.twimg.com/"):
+        return image_stem(candidate["key"]) == prefix
+    return candidate["key"] == item.get("key")
 
 
 def _warc_payload(raw, row, item, prefix, max_bytes):
-    expanded_limit = min(max_bytes, RECORD_LIMIT) + 2 * HEADER_LIMIT
+    cap = min(max_bytes, RECORD_LIMIT)
+    expanded_limit = cap + 2 * HEADER_LIMIT
     content = _inflate(raw, expanded_limit) if raw.startswith(b"\x1f\x8b") else raw
     if len(content) > expanded_limit:
         raise CommonCrawlError("Common Crawl WARC 记录超过大小限制。")
@@ -193,17 +163,16 @@ def _warc_payload(raw, row, item, prefix, max_bytes):
         raise CommonCrawlError("Common Crawl 捕获的不是完整成功响应。")
     if "content-length" in http and len(payload) != _number(http["content-length"], expanded_limit):
         raise CommonCrawlError("Common Crawl 媒体长度与响应头不符。")
-    transfer = http.get("transfer-encoding", "").lower()
-    if transfer:
+    if transfer := http.get("transfer-encoding", "").lower():
         if transfer != "chunked" or "content-length" in http:
             raise CommonCrawlError("Common Crawl HTTP 分块编码不受支持。")
         payload = _unchunk(payload, expanded_limit)
     encoding = http.get("content-encoding", "identity").lower()
     if encoding in {"gzip", "x-gzip", "deflate"}:
-        payload = _inflate(payload, min(max_bytes, RECORD_LIMIT), "deflate" if encoding == "deflate" else "gzip")
+        payload = _inflate(payload, cap, "deflate" if encoding == "deflate" else "gzip")
     elif encoding != "identity":
         raise CommonCrawlError("Common Crawl HTTP 内容编码不受支持。")
-    if len(payload) > min(max_bytes, RECORD_LIMIT) or not _media_valid(payload, item.get("kind")):
+    if len(payload) > cap or not _media_valid(payload, item.get("kind")):
         raise CommonCrawlError("Common Crawl 内容不是可验证的完整媒体文件。")
     return payload
 
@@ -212,9 +181,7 @@ class CommonCrawlSource:
     def __init__(self, fetch, check=lambda: None, log=lambda message: None, max_indexes=6):
         self.fetch, self.check, self.log = fetch, check, log
         self.max_indexes = max(1, min(int(max_indexes), 12))
-        self._collections = None
-        self._queries = {}
-        self.last_scope = []
+        self._collections, self._queries, self.last_scope = None, {}, []
 
     def _read(self, url, limit, headers=None):
         self.check()
@@ -239,72 +206,53 @@ class CommonCrawlSource:
                 raise CommonCrawlError("Common Crawl 集合列表格式无效。") from error
             if not isinstance(listings, list):
                 raise CommonCrawlError("Common Crawl 集合列表格式无效。")
-            self._collections = []
-            seen = set()
-            for collection in listings[:2048]:
-                if not isinstance(collection, dict):
-                    continue
-                ident = collection.get("id", "")
-                if isinstance(ident, str) and re.fullmatch(r"CC-MAIN-\d{4}-\d{2}", ident) and ident not in seen:
-                    seen.add(ident)
-                    self._collections.append(ident)
-            self._collections.sort(reverse=True)
+            self._collections = sorted({c["id"] for c in listings[:2048]
+                                        if isinstance(c, dict) and isinstance(c.get("id"), str) and _CC_ID_RE.fullmatch(c["id"])}, reverse=True)
             if not self._collections:
                 self._collections = None
                 raise CommonCrawlError("Common Crawl 未返回可用集合列表，不能据此判定已查完。")
         targets = []
         for value in [post.get("created_at", "")] + [c.get("timestamp", "") for c in post.get("captures", [])[:20]]:
             try:
-                if re.fullmatch(r"\d{14}", str(value)):
-                    date = datetime.strptime(value, "%Y%m%d%H%M%S")
-                else:
-                    date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                date = datetime.strptime(value, "%Y%m%d%H%M%S") if re.fullmatch(r"\d{14}", str(value)) else datetime.fromisoformat(value.replace("Z", "+00:00"))
                 targets.append((date.year, date.isocalendar().week))
             except (TypeError, ValueError, AttributeError):
                 continue
-        def distance(ident):
-            year, week = (int(x) for x in ident.split("-")[-2:])
-            return min((abs((year - y) * 53 + week - w) for y, w in targets), default=0)
-        nearby = sorted(self._collections, key=distance)
+        nearby = sorted(self._collections, key=lambda i: min((abs((int(i.split("-")[-2]) - y) * 53 + int(i.split("-")[-1]) - w) for y, w in targets), default=0))
         latest_count = min(2, self.max_indexes // 2) if targets else self.max_indexes
-        chosen = nearby[:self.max_indexes - latest_count]
-        chosen += [ident for ident in self._collections[:latest_count] if ident not in chosen]
-        chosen += [ident for ident in nearby if ident not in chosen]
+        chosen = list(dict.fromkeys(nearby[:self.max_indexes - latest_count] + self._collections[:latest_count] + nearby))
         if item is not None:
             from shiguangji.sources.search_plan import indexes_plan, update_progress
-            plan = indexes_plan(chosen, chosen[:self.max_indexes], item.get('cc_plan'))
-            item['cc_plan'] = plan
+            plan = item['cc_plan'] = indexes_plan(chosen, chosen[:self.max_indexes], item.get('cc_plan'))
             chosen = plan['indexes']
             available = set(chosen)
-            completed = [i for i in item.get("cc_completed_indexes", []) if i in available]
-            pending = [i for i in item.get("cc_pending_indexes", []) if i in available and i not in completed]
-            item["cc_completed_indexes"] = list(dict.fromkeys(completed))
-            item["cc_pending_indexes"] = list(dict.fromkeys(pending))
-            item["cc_index_errors"] = {index: error for index, error in item.get("cc_index_errors", {}).items() if index in available}
-            item["cc_catalog_size"] = len(chosen)
-            item["cc_remaining_indexes"] = [i for i in chosen if i not in completed]
-            item["cc_more"] = bool(item["cc_remaining_indexes"])
-            update_progress(plan, completed, pending, item["cc_index_errors"])
+            completed = list(dict.fromkeys(i for i in item.get("cc_completed_indexes", []) if i in available))
+            pending = list(dict.fromkeys(i for i in item.get("cc_pending_indexes", []) if i in available and i not in completed))
+            errors = {k: v for k, v in item.get("cc_index_errors", {}).items() if k in available}
+            remaining = [i for i in chosen if i not in completed]
+            item.update(cc_completed_indexes=completed, cc_pending_indexes=pending, cc_index_errors=errors,
+                        cc_catalog_size=len(chosen), cc_remaining_indexes=remaining, cc_more=bool(remaining))
+            update_progress(plan, completed, pending, errors)
             chosen = pending + [i for i in chosen if i not in completed and i not in pending]
         return chosen[:self.max_indexes]
 
     def _prepare_progress(self, item, prefix, match):
         identity = hashlib.sha256(json.dumps([SCAN_VERSION, item.get("kind"), prefix, match]).encode()).hexdigest()
         if item.get("cc_scan_identity") != identity or item.get("cc_scan_version") != SCAN_VERSION:
-            for key in ("cc_completed_indexes", "cc_pending_indexes", "cc_remaining_indexes"):
-                item[key] = []
             item.pop("cc_plan", None)
-            item["cc_index_errors"] = {}
-            item["cc_more"] = True
-            item["cc_catalog_size"] = 0
-        item["cc_scan_identity"] = identity
-        item["cc_scan_version"] = SCAN_VERSION
-        # Do not trust malformed state imported from older manifests.
+            item.update(cc_completed_indexes=[], cc_pending_indexes=[], cc_remaining_indexes=[],
+                        cc_index_errors={}, cc_more=True, cc_catalog_size=0)
+        item.update(cc_scan_identity=identity, cc_scan_version=SCAN_VERSION)
         for key in ("cc_completed_indexes", "cc_pending_indexes"):
             values = item.get(key, [])
-            item[key] = list(dict.fromkeys(v for v in values if isinstance(v, str) and re.fullmatch(r"CC-MAIN-\d{4}-\d{2}", v))) if isinstance(values, list) else []
+            item[key] = list(dict.fromkeys(v for v in values if isinstance(v, str) and _CC_ID_RE.fullmatch(v))) if isinstance(values, list) else []
         if not isinstance(item.get("cc_index_errors"), dict):
             item["cc_index_errors"] = {}
+
+    def _update_plan(self, item):
+        if item.get("cc_plan"):
+            from shiguangji.sources.search_plan import update_progress
+            update_progress(item["cc_plan"], item["cc_completed_indexes"], item["cc_pending_indexes"], item["cc_index_errors"])
 
     def _complete_index(self, item, index):
         if index not in item["cc_completed_indexes"]:
@@ -315,18 +263,18 @@ class CommonCrawlSource:
         item["cc_more"] = bool(item["cc_remaining_indexes"])
         self._update_plan(item)
 
-    def _update_plan(self,item):
-        if item.get("cc_plan"):
-            from shiguangji.sources.search_plan import update_progress
-            update_progress(item["cc_plan"],item["cc_completed_indexes"],item["cc_pending_indexes"],item["cc_index_errors"])
-
     def _pending_index(self, item, index, error, request_sent):
         if index not in item["cc_pending_indexes"]:
             item["cc_pending_indexes"].append(index)
-        item["cc_index_errors"][index] = {"type": type(error).__name__, "error": str(error)[:400],
-                                          "request_sent": bool(request_sent)}
+        item["cc_index_errors"][index] = {"type": type(error).__name__, "error": str(error)[:400], "request_sent": bool(request_sent)}
         item["cc_more"] = True
         self._update_plan(item)
+
+    def _cache_query(self, url, rows):
+        self._queries[url] = rows
+        if len(self._queries) > 256:
+            del self._queries[next(iter(self._queries))]
+        return url, rows
 
     def _query(self, index, pattern, match):
         url = f"https://index.commoncrawl.org/{index}-index?" + urlencode({
@@ -338,16 +286,10 @@ class CommonCrawlSource:
         try:
             raw, metadata = self._read(url, INDEX_LIMIT)
         except Exception as error:
-            # The CDX API uses 404 for an empty result; cancellation and all other
-            # transport errors propagate so callers cannot cache a false absence.
             if getattr(error, "code", None) == 404 or re.search(r"HTTP(?: Error)?\s+404\b", str(error)):
-                close = getattr(error, "close", None)
-                if callable(close):
+                if callable(close := getattr(error, "close", None)):
                     close()
-                self._queries[url] = []
-                if len(self._queries) > 256:
-                    del self._queries[next(iter(self._queries))]
-                return url, []
+                return self._cache_query(url, [])
             raise
         if metadata.get("content_encoding", "").lower() == "gzip":
             raw = _inflate(raw, INDEX_LIMIT)
@@ -361,10 +303,7 @@ class CommonCrawlSource:
                     rows.append(row)
         except (ValueError, UnicodeError) as error:
             raise CommonCrawlError("Common Crawl 索引响应无效。") from error
-        self._queries[url] = rows
-        if len(self._queries) > 256:
-            del self._queries[next(iter(self._queries))]
-        return url, rows
+        return self._cache_query(url, rows)
 
     def _recover_rows(self, rows, evidence, item, prefix, max_bytes, attempted):
         record_error = None
@@ -393,8 +332,7 @@ class CommonCrawlSource:
             attempted.add(identity)
             retrieved_url = "https://data.commoncrawl.org/" + filename
             raw, metadata = self._read(retrieved_url, length, {"Range": f"bytes={offset}-{offset + length - 1}", "Accept-Encoding": "identity"})
-            expected_range = f"bytes {offset}-{offset + length - 1}/"
-            if len(raw) != length or (metadata.get("content_range") and not str(metadata["content_range"]).startswith(expected_range)):
+            if len(raw) != length or (metadata.get("content_range") and not str(metadata["content_range"]).startswith(f"bytes {offset}-{offset + length - 1}/")):
                 raise CommonCrawlError("Common Crawl 返回的文件范围与索引不符。")
             try:
                 data = _warc_payload(raw, row, item, prefix, max_bytes)
@@ -402,9 +340,8 @@ class CommonCrawlSource:
                 self.log(str(error))
                 record_error = error
                 continue
-            return {"data": data, "source": "common_crawl", "url": row["url"],
-                    "retrieved_url": retrieved_url, "captured_at": str(row.get("timestamp", "")),
-                    "evidence_url": evidence}
+            return {"data": data, "source": "common_crawl", "url": row["url"], "retrieved_url": retrieved_url,
+                    "captured_at": str(row.get("timestamp", "")), "evidence_url": evidence}
         if record_error:
             raise record_error
         if len(rows) >= RESULTS_PER_INDEX:
@@ -412,29 +349,19 @@ class CommonCrawlSource:
         return None
 
     def recover(self, item, post, max_bytes):
-        """Try one bounded round, updating resumable scan fields on ``item``.
-
-        Persist the item in the caller's normal checkpoint even on failure.
-        ``cc_completed_indexes`` contains only fully read empty/mismatched
-        queries, never failed, cancelled, capped or unread media responses.
-        ``cc_more`` permits the next round to bypass a whole-media empty cache.
-        A fresh source instance refreshes the catalog for each collection run.
-        """
         self.last_scope = []
         self.check()
         prefix, match = _scope(item, post)
         if not prefix or max_bytes < 0:
             return None
-        if max_bytes == 0:
-            max_bytes = RECORD_LIMIT
+        max_bytes = max_bytes or RECORD_LIMIT
         self._prepare_progress(item, prefix, match)
         indexes = self._indexes(post, item)
         if not indexes:
             self.log("Common Crawl：已完成当前已知集合的有界查询；新集合发布后可继续检查。")
             return None
         self.log("Common Crawl：本轮续查 " + "、".join(indexes) + "；仅查询所列集合，不代表全部历史存档。")
-        attempted = set()
-        first_error = None
+        attempted, first_error = set(), None
         for index in indexes:
             self.check()
             queried = False
@@ -442,25 +369,22 @@ class CommonCrawlSource:
                 evidence, rows = self._query(index, prefix, match)
                 queried = True
                 self.last_scope.append(index)
-                result = self._recover_rows(rows, evidence, item, prefix, max_bytes, attempted)
-                if result:
+                if result := self._recover_rows(rows, evidence, item, prefix, max_bytes, attempted):
                     item["cc_pending_indexes"] = [i for i in item["cc_pending_indexes"] if i != index]
                     item["cc_index_errors"].pop(index, None)
-                    item["cc_recovered_index"] = index
-                    item["cc_more"] = False
+                    item.update(cc_recovered_index=index, cc_more=False)
                     return result
                 self._complete_index(item, index)
             except Exception as error:
                 cancelled = type(error).__name__ in {"Cancelled", "CancelledError"} or getattr(error, 'batch_stop', False)
-                if not queried and not cancelled and getattr(error, "request_sent", True):
+                sent = not cancelled and getattr(error, "request_sent", True)
+                if not queried and sent:
                     self.last_scope.append(index)
-                self._pending_index(item, index, error, queried or (not cancelled and getattr(error, "request_sent", True)))
+                self._pending_index(item, index, error, queried or sent)
                 if cancelled:
                     raise
                 first_error = first_error or error
                 self.log(f"Common Crawl {index} 未完成：{type(error).__name__}。保留续查进度。")
-                # A stopped source/budget cannot usefully query more indexes
-                # this round. Real per-index errors may allow later indexes.
                 if not getattr(error, "request_sent", True):
                     break
         if first_error:

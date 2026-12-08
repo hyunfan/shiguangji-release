@@ -117,6 +117,38 @@ class AtomicStorageTests(unittest.TestCase):
                 atomic_io.publish_if_changed(path, b'one')
                 replace.assert_not_called()
 
+    def test_export_offline_incremental_skips_unchanged_posts_and_make_zip_reuses_generation(self):
+        from shiguangji.storage import collection_export
+        from shiguangji.storage.collection_store import Store
+        with tempfile.TemporaryDirectory() as folder:
+            col = Path(folder) / 'alice'
+            store = Store(col, 'alice')
+            try:
+                store.put_posts([
+                    {'id': '100', 'username': 'alice', 'text': 'hello one', 'text_source': 'html',
+                     'created_at': '2024-01-01T00:00:00Z', 'date_source': 'page', 'url': 'https://x.com/alice/status/100',
+                     'media': [], 'captures': [], 'text_versions': [], 'content_status': 'recovered', 'content_note': '', 'content_reason': ''},
+                    {'id': '101', 'username': 'alice', 'text': 'hello two', 'text_source': 'html',
+                     'created_at': '2024-01-02T00:00:00Z', 'date_source': 'page', 'url': 'https://x.com/alice/status/101',
+                     'media': [], 'captures': [], 'text_versions': [], 'content_status': 'recovered', 'content_note': '', 'content_reason': ''},
+                ])
+                collection_export.export_collection(store, 'complete', [], full=True)
+                p100 = col / 'posts/2024/01/100.txt'
+                p101 = col / 'posts/2024/01/101.txt'
+                mt100 = p100.stat().st_mtime_ns
+                # Update only post 101; post 100 should not be rewritten on incremental export.
+                p = next(x for x in store.posts() if x['id'] == '101')
+                p['text'] = 'hello two updated'
+                store.save_post(p)
+                collection_export.export_collection(store, 'complete', [], full=True)
+                self.assertEqual(p100.stat().st_mtime_ns, mt100)
+                self.assertIn('hello two updated', p101.read_text(encoding='utf-8'))
+            finally:
+                store.close()
+            with patch('shiguangji.storage.collection_export.export_offline', side_effect=AssertionError('should reuse current generation')):
+                zip_path = collection_export.make_zip(col)
+            self.assertTrue(zip_path.is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

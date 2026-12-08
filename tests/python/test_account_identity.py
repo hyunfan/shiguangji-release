@@ -274,6 +274,20 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(info['status'],'unknown')
         self.assertEqual(info['aliases'],[])
 
+    def test_snapshot_cache_hits_and_invalidates_on_update(self):
+        from shiguangji.platforms import account_identity
+        self.record('alice', '123')
+        first = account_identity.snapshot(self.base, 'alice')
+        self.assertEqual(first['user_id'], '123')
+        self.assertEqual(first['aliases'], [])
+        # Mutating return copy must not pollute cached entry, and a new DB write invalidates cache.
+        first['aliases'].append({'username': 'tampered', 'state': 'verified'})
+        second = account_identity.snapshot(self.base, 'alice')
+        self.assertEqual(second['aliases'], [])
+        self.record('oldalice', '123')
+        third = account_identity.snapshot(self.base, 'alice')
+        self.assertEqual([a['username'] for a in third['aliases']], ['oldalice'])
+
 
 if __name__=='__main__':
     unittest.main()

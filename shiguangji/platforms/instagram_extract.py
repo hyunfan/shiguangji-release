@@ -3,7 +3,8 @@ import hashlib
 import json
 import re
 from urllib.parse import urlsplit, urljoin
-from shiguangji.platforms.extractor import Document, original_url, iso_date, merge_post
+from shiguangji.core.archive_support import mapping
+from shiguangji.platforms.extractor import Document, iso_date, merge_post, original_url
 from shiguangji.platforms.platform_accounts import IG_HOSTS, instagram_username
 
 
@@ -112,41 +113,34 @@ def owner_name(obj):
 
 
 def from_object(obj, handle):
-    code = obj.get('shortcode') or obj.get('code') or shortcode(obj.get('url','')) or shortcode(obj.get('mainEntityOfPage','') if isinstance(obj.get('mainEntityOfPage'),str) else '')
-    if not isinstance(code,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,32}',code):
+    code = obj.get('shortcode') or obj.get('code') or shortcode(obj.get('url', '')) or (shortcode(obj['mainEntityOfPage']) if isinstance(obj.get('mainEntityOfPage'), str) else '')
+    if not isinstance(code, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', code):
         return None
-    p = blank_post(code,handle)
+    p = blank_post(code, handle)
     caption = obj.get('caption')
-    if isinstance(caption,dict):
+    if isinstance(caption, dict):
         caption = caption.get('text')
-    if not isinstance(caption,str):
-        edges = (obj.get('edge_media_to_caption') or {}).get('edges',[])
-        caption = next((e.get('node',{}).get('text') for e in edges if isinstance(e,dict) and isinstance(e.get('node'),dict)), '')
-    p['text'] = caption or (obj.get('articleBody') if isinstance(obj.get('articleBody'),str) else '') or (obj.get('description') if isinstance(obj.get('description'),str) else '')
+    if not isinstance(caption, str):
+        edges = mapping(obj.get('edge_media_to_caption')).get('edges', [])
+        caption = next((mapping(e.get('node')).get('text') for e in edges if isinstance(e, dict)), '')
+    p['text'] = caption or (obj.get('articleBody') if isinstance(obj.get('articleBody'), str) else '') or (obj.get('description') if isinstance(obj.get('description'), str) else '')
     p['text_source'] = 'json'
     p['created_at'] = iso_date(obj.get('taken_at_timestamp') or obj.get('taken_at') or obj.get('datePublished') or obj.get('uploadDate') or obj.get('date'))
     p['date_source'] = 'page' if p['created_at'] else 'unknown'
-    children = obj.get('carousel_media') or [e.get('node',{}) for e in (obj.get('edge_sidecar_to_children') or {}).get('edges',[]) if isinstance(e,dict)] or [obj]
-    for child in children:
-        if not isinstance(child,dict):
-            continue
-        urls = [(child.get(k),kind) for k,kind in (('display_url','image'),('display_src','image'),('thumbnail_src','image'),('video_url','video'),('contentUrl','video' if child.get('@type')=='VideoObject' else 'image'))]
+    children = obj.get('carousel_media') or [e.get('node', {}) for e in mapping(obj.get('edge_sidecar_to_children')).get('edges', []) if isinstance(e, dict)] or [obj]
+    for child in (c for c in children if isinstance(c, dict)):
+        urls = [(child.get(k), kind) for k, kind in (('display_url', 'image'), ('display_src', 'image'), ('thumbnail_src', 'image'), ('video_url', 'video'), ('contentUrl', 'video' if child.get('@type') == 'VideoObject' else 'image'))]
         images = child.get('image') or []
-        for img in images if isinstance(images,list) else [images]:
-            urls.append((img.get('url') if isinstance(img,dict) else img,'image'))
-        for key,kind in (('display_resources','image'),('video_versions','video')):
-            for item in child.get(key,[]) or []:
-                if isinstance(item,dict):urls.append((item.get('src') or item.get('url'),kind))
-        image_versions = child.get('image_versions2') or {}
-        if isinstance(image_versions,dict):
-            urls.extend((i.get('url'),'image') for i in image_versions.get('candidates',[]) if isinstance(i,dict))
-        for value,kind in urls:
-            if not isinstance(value,str):continue
-            item = media_item(value,kind)
-            if item:
-                prior = next((m for m in p['media'] if m['key']==item['key']),None)
-                if prior:prior['urls'] = list(dict.fromkeys(prior['urls']+item['urls']))
-                else:p['media'].append(item)
+        urls.extend((img.get('url') if isinstance(img, dict) else img, 'image') for img in (images if isinstance(images, list) else [images]))
+        for key, kind in (('display_resources', 'image'), ('video_versions', 'video')):
+            urls.extend((it.get('src') or it.get('url'), kind) for it in (child.get(key) or []) if isinstance(it, dict))
+        urls.extend((i.get('url'), 'image') for i in mapping(child.get('image_versions2')).get('candidates', []) if isinstance(i, dict))
+        for value, kind in urls:
+            if isinstance(value, str) and (item := media_item(value, kind)):
+                if prior := next((m for m in p['media'] if m['key'] == item['key']), None):
+                    prior['urls'] = list(dict.fromkeys(prior['urls'] + item['urls']))
+                else:
+                    p['media'].append(item)
     return p
 
 

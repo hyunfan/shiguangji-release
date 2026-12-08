@@ -336,6 +336,52 @@ class SourceClientTests(unittest.TestCase):
         self.assertEqual(data, payload)
         self.assertEqual(meta["status"], 206)
 
+    def test_keepalive_handler_reuses_connection_and_retries_stale_disconnect(self):
+        import http.client
+        from unittest.mock import patch
+        from urllib.request import Request
+        from shiguangji.sources.cancellation import KeepAliveHTTPSHandler
+        created = []
+        class FakeResp:
+            def __init__(self, body):
+                self._buf, self.headers, self.status, self.reason, self.will_close, self._closed = io.BytesIO(body), Message(), 200, "OK", False, False
+            def read(self, amt=None):
+                data = self._buf.read(amt)
+                if not data or amt is None:
+                    self._closed = True
+                return data
+            def isclosed(self):
+                return self._closed
+            def close(self):
+                self._closed = True
+        class FakeConn:
+            def __init__(self, host, port, timeout=None, context=None):
+                self.host, self.port, self.timeout, self.sock, self.calls, self.closed = host, port, timeout, object(), 0, False
+                created.append(self)
+            def request(self, method, selector, body=None, headers=None):
+                self.calls += 1
+                if self.calls == 2 and len(created) == 1 and getattr(self, "fail_next", False):
+                    raise http.client.RemoteDisconnected("stale")
+            def getresponse(self):
+                return FakeResp(b"ok")
+            def close(self):
+                self.closed, self.sock = True, None
+        handler = KeepAliveHTTPSHandler()
+        with patch("http.client.HTTPSConnection", FakeConn):
+            with handler.https_open(Request("https://example.invalid/one")) as r1:
+                self.assertEqual(r1.read(), b"ok")
+            with handler.https_open(Request("https://example.invalid/two")) as r2:
+                self.assertEqual(r2.read(), b"ok")
+            self.assertEqual(len(created), 1)
+            self.assertEqual(created[0].calls, 2)
+            # Simulate stale idle connection closing on reuse -> transparent single retry on fresh conn.
+            created[0].calls = 1
+            created[0].fail_next = True
+            with handler.https_open(Request("https://example.invalid/three")) as r3:
+                self.assertEqual(r3.read(), b"ok")
+            self.assertEqual(len(created), 2)
+            self.assertTrue(created[0].closed)
+
 
 if __name__ == "__main__":
     unittest.main()

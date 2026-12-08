@@ -126,6 +126,13 @@ def media_valid(data, kind=None):
     return False
 
 
+def media_destination(folder, post, item):
+    month = post.get('created_at', '')[:7]
+    month = month.replace('-', '/') if len(month) == 7 and month[:4].isdigit() and month[4] == '-' and month[5:].isdigit() else 'unknown-date'
+    key = hashlib.sha256(item['key'].encode()).hexdigest()[:12]
+    return Path(folder) / 'media' / month / f"{post['id']}_{key}.bin"
+
+
 def file_valid(path, kind=None):
     try:
         with Path(path).open('rb') as stream:

@@ -804,6 +804,39 @@ class MediaRecoveryTests(unittest.TestCase):
             self.assertTrue(engine.check_cached(post, post["media"][0]))
             self.assertTrue(recent_check(post))
 
+    def test_cached_links_persists_index_in_sqlite_and_invalidates_on_file_change(self):
+        import gzip as _gzip
+        from unittest.mock import patch
+        from shiguangji.storage.collection_store import Store
+        video_url = "https://video.twimg.com/ext_tw_video/777/pu/vid/640x360/clip.mp4"
+        video_url_v2 = "https://video.twimg.com/ext_tw_video/777/pu/vid/1280x720/clip_hd.mp4"
+        post = post_with({"key": "video.twimg.com/ext_tw_video/777/", "kind": "video", "reference_only": True,
+                          "urls": ["https://video.twimg.com/ext_tw_video/777/"], "status": "link_only", "path": ""})
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder), "alice")
+            try:
+                raw_dir = Path(folder) / "raw"
+                raw_dir.mkdir(exist_ok=True)
+                gz = raw_dir / "snap1.txt.gz"
+                gz.write_bytes(_gzip.compress(f'<a href="{video_url}">v</a>'.encode("utf-8")))
+                collector = FixtureCollector(folder, post)
+                collector.store = store
+                e1 = RecoveryEngine(collector, http=FixtureHTTP(collector.stop), discover=no_discovery, common_crawl=FixtureCC())
+                e1.cached_links([post])
+                self.assertIn(video_url, [u for u, _ in e1.local_candidates.get("video.twimg.com/ext_tw_video/777/", [])])
+                # Second call must hit SQLite cache without decompressing unchanged .txt.gz.
+                e2 = RecoveryEngine(collector, http=FixtureHTTP(collector.stop), discover=no_discovery, common_crawl=FixtureCC())
+                with patch("shiguangji.media.media_recovery._scan_raw_video_file", side_effect=AssertionError("should use cache")):
+                    e2.cached_links([post])
+                self.assertIn(video_url, [u for u, _ in e2.local_candidates.get("video.twimg.com/ext_tw_video/777/", [])])
+                # Modifying the file must invalidate its cache entry and discover the new URL.
+                gz.write_bytes(_gzip.compress(f'<a href="{video_url_v2}">v2</a>'.encode("utf-8")))
+                e3 = RecoveryEngine(collector, http=FixtureHTTP(collector.stop), discover=no_discovery, common_crawl=FixtureCC())
+                e3.cached_links([post])
+                self.assertIn(video_url_v2, [u for u, _ in e3.local_candidates.get("video.twimg.com/ext_tw_video/777/", [])])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

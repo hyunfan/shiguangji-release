@@ -10,8 +10,11 @@ import sqlite3
 import tempfile
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import gzip
 import sys
+import zlib
 if __package__ in (None, ''):
     # 以文件路径运行（自身子进程或命令行）时，从应用根目录导入 shiguangji 包。
     _here, _root = Path(__file__).resolve().parent, str(Path(__file__).resolve().parents[2])
@@ -27,10 +30,7 @@ from shiguangji.storage import compressed_files as stored
 
 
 def digest(path):
-    h=hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for block in iter(lambda:stream.read(1024*1024),b''):h.update(block)
-    return h.hexdigest()
+    return stored.file_sha256(path)
 
 
 def sqlite_copy(source,destination,timeout=30):
@@ -38,8 +38,61 @@ def sqlite_copy(source,destination,timeout=30):
         deadline=time.monotonic()+timeout
         def check(status,remaining,total):
             if time.monotonic()>deadline:raise TimeoutError('数据库备份等待超时，原数据库未修改，请稍后重试。')
-        reader.backup(writer,pages=128,sleep=0.05,progress=check)
+        reader.backup(writer,pages=1024,sleep=0.005,progress=check)
         if writer.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('数据库备份校验失败')
+
+
+def _hash_item(item):
+    relative, source = item
+    size, mtime_ns, sha, raw_gz = stored.stat_and_digest(source)
+    return relative, source, [size, mtime_ns], sha, raw_gz
+
+
+def _object_matches(object_path, sha, raw_gz=None):
+    if raw_gz is not None:
+        packed = stored.packed_path(object_path)
+        try:
+            if not packed.is_symlink() and packed.stat().st_size == len(raw_gz) and packed.read_bytes() == raw_gz:
+                return True
+        except OSError:
+            pass
+    return stored.matches(object_path, sha)
+
+
+def _store_object(destination, relative, source, size, sha):
+    object_path = destination / 'objects' / sha[:2] / sha
+    require_space(destination, size)
+    object_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=sha + '.', suffix='.part', dir=object_path.parent)
+    os.close(descriptor)
+    temp = Path(temporary)
+    try:
+        if not source.is_file() and '/raw/' in relative and not object_path.exists():
+            shutil.copyfile(stored.packed_path(source), temp)
+            if temp.stat().st_size <= 4 * 1024 * 1024:
+                got = hashlib.sha256(zlib.decompress(temp.read_bytes(), 16 + zlib.MAX_WBITS)).hexdigest()
+            else:
+                with gzip.open(temp, 'rb') as reader:
+                    got = hashlib.file_digest(reader, 'sha256').hexdigest() if hasattr(hashlib, 'file_digest') else hashlib.sha256(reader.read()).hexdigest()
+            if got != sha:
+                raise ValueError('媒体备份内容发生变化，请重试')
+            replace_file(temp, stored.packed_path(object_path))
+        else:
+            if source.is_file():
+                shutil.copyfile(source, temp)
+            else:
+                stored.copy_stored(source, temp)
+            if digest(temp) != sha:
+                raise ValueError('媒体备份内容发生变化，请重试')
+            if '/raw/' in relative and not object_path.exists():
+                stored.compress_file(temp, destination, expected=sha, sync=False)
+            if temp.exists():
+                replace_file(temp, object_path)
+            else:
+                replace_file(stored.packed_path(temp), stored.packed_path(object_path))
+    finally:
+        temp.unlink(missing_ok=True)
+        stored.packed_path(temp).unlink(missing_ok=True)
 
 
 def backup_collection(base,handle,destination,progress=lambda text:None):
@@ -59,39 +112,44 @@ def backup_collection(base,handle,destination,progress=lambda text:None):
                     if source.is_symlink() or not source.resolve().is_relative_to(folder):raise ValueError('备份文件超出合集目录')
                     files[source.relative_to(base).as_posix()]=source
         state_path=destination/(handle+'.json')
-        records={}
-        added=0
-        for number,(relative,source) in enumerate(files.items(),1):
-            stat=stored.logical_stat(source)
-            fingerprint=[stat.st_size,stat.st_mtime_ns]
-            sha=stored.digest_stored(source)
-            object_path=destination/'objects'/sha[:2]/sha
-            # Existing immutable objects are rechecked before referencing them.
-            if not stored.matches(object_path,sha):
-                require_space(destination,stat.st_size)
-                object_path.parent.mkdir(parents=True,exist_ok=True)
-                # Separate accounts may contain identical files. Their staging
-                # files must not collide when an external backup and the app run
-                # together; only the verified, immutable final object is shared.
-                descriptor, temporary = tempfile.mkstemp(prefix=sha+'.',suffix='.part',dir=object_path.parent)
-                os.close(descriptor)
-                temp=Path(temporary)
-                try:
-                    if source.is_file():shutil.copyfile(source,temp)
-                    else:stored.copy_stored(source,temp)
-                    if digest(temp)!=sha:raise ValueError('媒体备份内容发生变化，请重试')
-                    # Compress privately, then publish immutable bytes in one
-                    # rename. Two accounts may share the same raw object.
-                    if '/raw/' in relative and not object_path.exists():
-                        stored.compress_file(temp,destination,expected=sha)
-                    if temp.exists():replace_file(temp,object_path)
-                    else:replace_file(stored.packed_path(temp),stored.packed_path(object_path))
-                    added+=1
-                finally:
-                    temp.unlink(missing_ok=True)
-                    stored.packed_path(temp).unlink(missing_ok=True)
-            records[relative]={'sha256':sha,'fingerprint':fingerprint}
-            if number%100==0:progress(f'备份文件 {number}/{len(files)}，新增复制 {added} 个')
+        items = list(files.items())
+        workers = min(8, max(2, os.cpu_count() or 4))
+        if len(items) > 4:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                hashed = list(pool.map(_hash_item, items))
+                unique_gz = {}
+                for _, _, _, sha, raw_gz in hashed:
+                    if sha not in unique_gz or (unique_gz[sha] is None and raw_gz is not None):
+                        unique_gz[sha] = raw_gz
+                unique_pairs = sorted(unique_gz.items())
+                ok_map = dict(zip((s for s, _ in unique_pairs),
+                                  pool.map(lambda kv: _object_matches(destination/'objects'/kv[0][:2]/kv[0], kv[0], kv[1]), unique_pairs),
+                                  strict=True))
+                missing = {}
+                for relative, source, fp, sha, _ in hashed:
+                    if not ok_map.get(sha) and sha not in missing:
+                        missing[sha] = (relative, source, fp[0], sha)
+                if len(missing) > 4:
+                    list(pool.map(lambda row: _store_object(destination, *row), missing.values()))
+                else:
+                    for row in missing.values():
+                        _store_object(destination, *row)
+        else:
+            hashed = [_hash_item(it) for it in items]
+            unique_gz = {}
+            for _, _, _, sha, raw_gz in hashed:
+                if sha not in unique_gz or (unique_gz[sha] is None and raw_gz is not None):
+                    unique_gz[sha] = raw_gz
+            ok_map = {s: _object_matches(destination/'objects'/s[:2]/s, s, gz) for s, gz in unique_gz.items()}
+            missing = {}
+            for relative, source, fp, sha, _ in hashed:
+                if not ok_map.get(sha) and sha not in missing:
+                    missing[sha] = (relative, source, fp[0], sha)
+                    _store_object(destination, relative, source, fp[0], sha)
+        added = len(missing)
+        records = {relative: {'sha256': sha, 'fingerprint': fp} for relative, _, fp, sha, _ in hashed}
+        if len(records) >= 100:
+            progress(f'备份文件 {len(records)}/{len(records)}，新增复制 {added} 个')
         with tempfile.TemporaryDirectory(prefix='snapshot-',dir=destination) as temporary:
             temp=Path(temporary)
             sources={handle+'/archive.sqlite':folder/'archive.sqlite'}

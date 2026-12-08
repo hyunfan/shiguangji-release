@@ -11,6 +11,9 @@ class Store:
         self.folder.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.folder / "archive.sqlite")
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA temp_store=MEMORY")
+        self.db.execute("PRAGMA cache_size=-16000")
         self._batch = False
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS captures(timestamp TEXT, original TEXT, mimetype TEXT, digest TEXT,
@@ -50,19 +53,35 @@ class Store:
                     self.db.execute("INSERT OR REPLACE INTO index_progress VALUES(?,?,?,?)", (index_url, next_key, now(), int(not next_key)))
             finally:
                 self._batch = False
-    def put_post(self, p):
-        row = self.db.execute("SELECT data FROM posts WHERE id=?", (p["id"],)).fetchone()
+    def _merge_with_row(self, p, raw):
+        if raw is not None:
+            return merge_post(json.loads(raw), p)
         initial = blank_post(p["id"], p.get("username", self.handle))
         if p.get("platform") == "instagram":
             initial.update(url=p["url"], platform="instagram", shortcode=p.get("shortcode", ""), created_at="", date_source="unknown")
-        merged = merge_post(json.loads(row[0]), p) if row else merge_post(initial, p)
-        self.save_post(merged)
+        return merge_post(initial, p)
+    def put_post(self, p):
+        row = self.db.execute("SELECT data FROM posts WHERE id=?", (p["id"],)).fetchone()
+        self.save_post(self._merge_with_row(p, row[0] if row else None))
     def put_posts(self, posts):
+        if not posts:
+            return
         with self.db:
             self._batch = True
             try:
+                ids = list({p["id"] for p in posts})
+                existing = {}
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i:i + 500]
+                    q = ",".join("?" * len(chunk))
+                    for pid, raw in self.db.execute(f"SELECT id, data FROM posts WHERE id IN ({q})", chunk):
+                        existing[pid] = raw
                 for p in posts:
-                    self.put_post(p)
+                    merged = self._merge_with_row(p, existing.get(p["id"]))
+                    raw = json.dumps(merged, ensure_ascii=False)
+                    if existing.get(p["id"]) != raw:
+                        self.db.execute("INSERT INTO posts VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", (p["id"], raw))
+                        existing[p["id"]] = raw
             finally:
                 self._batch = False
     def save_post(self, p):

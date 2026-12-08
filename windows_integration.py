@@ -45,7 +45,6 @@ def launcher_arguments(root, *arguments):
 
 
 def protocol_command(root):
-    # The URI is one quoted argument; it is strictly checked before any action.
     return subprocess.list2cmdline([str(pythonw_path(root))]) + " " + launcher_arguments(root) + ' --protocol "%1"'
 
 
@@ -69,8 +68,7 @@ def _read_protocol():
                       "owner": _registry_value(key, "XWaybackLibraryRoot")}
     except FileNotFoundError:
         return None
-    for path, fields in (("shell", {"verb": ""}),
-                         ("shell\\open\\command", {"command": "", "delegate": "DelegateExecute"})):
+    for path, fields in (("shell", {"verb": ""}), ("shell\\open\\command", {"command": "", "delegate": "DelegateExecute"})):
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_PATH + "\\" + path) as key:
                 result.update({field: _registry_value(key, name) for field, name in fields.items()})
@@ -80,7 +78,6 @@ def _read_protocol():
 
 
 def protocol_available(root=ROOT):
-    """Only advertise a link when it launches this exact installation."""
     if os.name != "nt" or winreg is None:
         return False
     try:
@@ -90,24 +87,21 @@ def protocol_available(root=ROOT):
 
 
 def _write_protocol(expected):
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, REGISTRY_PATH, 0, winreg.KEY_WRITE) as key:
-        for name, value in (("", expected["name"]), ("URL Protocol", ""),
-                            ("XWaybackLibraryRoot", expected["owner"])):
-            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, REGISTRY_PATH + "\\shell", 0, winreg.KEY_WRITE) as key:
-        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "open")
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, REGISTRY_PATH + "\\shell\\open\\command", 0, winreg.KEY_WRITE) as key:
-        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, expected["command"])
+    entries = ((REGISTRY_PATH, (("", expected["name"]), ("URL Protocol", ""), ("XWaybackLibraryRoot", expected["owner"]))),
+               (REGISTRY_PATH + "\\shell", (("", "open"),)),
+               (REGISTRY_PATH + "\\shell\\open\\command", (("", expected["command"]),)))
+    for subkey, pairs in entries:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_WRITE) as key:
+            for name, value in pairs:
+                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
 
 
 def special_folder(name):
-    ids = {"desktop": 0x10, "startup": 0x07}
     buffer = ctypes.create_unicode_buffer(32768)
-    shell = ctypes.WinDLL("shell32", use_last_error=True)
-    function = shell.SHGetFolderPathW
-    function.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_wchar_p]
-    function.restype = ctypes.c_long
-    result = function(None, ids[name], None, 0, buffer)
+    fn = ctypes.WinDLL("shell32", use_last_error=True).SHGetFolderPathW
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_wchar_p]
+    fn.restype = ctypes.c_long
+    result = fn(None, {"desktop": 0x10, "startup": 0x07}[name], None, 0, buffer)
     if result != 0 or not Path(buffer.value).is_dir():
         raise OSError(f"无法读取 Windows {name} 文件夹（{result}）。")
     return Path(buffer.value)
@@ -121,7 +115,7 @@ def _shortcut(operation, path, values=None):
 def _shortcut_values(root, stop=False):
     root = Path(root).resolve()
     return {"target": str(pythonw_path(root)), "arguments": launcher_arguments(root, *(["--stop"] if stop else [])),
-            "cwd": str(root), "description": DESCRIPTION + " | " + str(root)}
+            "cwd": str(root), "description": f"{DESCRIPTION} | {root}"}
 
 
 def _matching_shortcut(actual, expected):
@@ -137,21 +131,18 @@ def _check_shortcut(path, values):
 
 
 def install(root=ROOT):
-    """Register desktop start/stop entries for this user; leave login startup untouched."""
     if os.name != "nt" or winreg is None:
         raise RuntimeError("桌面入口仅支持 Windows。")
     root = Path(root).resolve()
     for name in ("desktop_launcher.pyw", "launcher.py", "app.py", "windows_integration.py"):
         if not (root / name).is_file():
             raise RuntimeError(f"缺少 {name}，请先完整解压工具。")
-    expected = _expected_protocol(root)
-    current = _read_protocol()
+    expected, current = _expected_protocol(root), _read_protocol()
     if current is not None and current != expected:
         raise RuntimeError("启动协议已由另一个安装目录或程序注册，没有覆盖它。")
     desktop = special_folder("desktop")
     entries = [(desktop / SHORTCUT_NAME, _shortcut_values(root), "desktop"),
                (desktop / STOP_SHORTCUT_NAME, _shortcut_values(root, stop=True), "stop")]
-    # Check ownership of every destination before modifying any of them.
     for path, values, _ in entries:
         _check_shortcut(path, values)
     output = {"autostart": "unchanged"}
@@ -169,28 +160,24 @@ def install(root=ROOT):
 
 def _message_error(message):
     if os.name == "nt":
-        function = ctypes.WinDLL("user32", use_last_error=True).MessageBoxW
-        function.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
-        function.restype = ctypes.c_int
-        function(None, message, "时光集启动提示", 0x10)
+        fn = ctypes.WinDLL("user32", use_last_error=True).MessageBoxW
+        fn.argtypes, fn.restype = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint], ctypes.c_int
+        fn(None, message, "时光集启动提示", 0x10)
     elif sys.stderr is not None:
         print(message, file=sys.stderr)
 
 
 def _launch_action(argv):
-    if not argv:
+    if not argv or (len(argv) == 2 and argv[0] == "--protocol" and argv[1] in (OPEN_URI, OPEN_URI + "/")):
         return "open"
     if argv == ["--no-open"]:
         return "start"
     if argv == ["--stop"]:
         return "stop"
-    if len(argv) == 2 and argv[0] == "--protocol" and argv[1] in (OPEN_URI, OPEN_URI + "/"):
-        return "open"
     raise ValueError("启动参数无效。请使用桌面的“时光集”快捷方式；网页启动仅接受固定的 open 链接。")
 
 
 def desktop_main(argv=None, root=ROOT):
-    """A pythonw-safe entry point with a visible error and a persistent log."""
     root = Path(root).resolve()
     argv = list(sys.argv[1:] if argv is None else argv)
     log_path = root / "runtime" / "desktop-launcher.log"
@@ -210,10 +197,8 @@ def desktop_main(argv=None, root=ROOT):
                 health = launcher.ping(port)
                 if not health or not health.get("data_dir") or not _same_path(health["data_dir"], root / "collections"):
                     raise RuntimeError("后台状态暂时无法确认，请稍后重试。")
-                if action == "open":
-                    url = f"http://127.0.0.1:{port}/"
-                    if not webbrowser.open(url):
-                        raise RuntimeError(f"后台已启动，但无法自动打开浏览器。请手动打开：{url}")
+                if action == "open" and not webbrowser.open(f"http://127.0.0.1:{port}/"):
+                    raise RuntimeError(f"后台已启动，但无法自动打开浏览器。请手动打开：http://127.0.0.1:{port}/")
                 return 0
             except Exception:
                 traceback.print_exc()

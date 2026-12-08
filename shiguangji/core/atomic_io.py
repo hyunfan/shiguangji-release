@@ -24,7 +24,7 @@ def replace_file(source, destination):
             time.sleep(min(0.05 * 2 ** attempt, 0.5))
 
 
-def atomic_write_bytes(path, data):
+def atomic_write_bytes(path, data, *, sync=True):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
@@ -32,8 +32,9 @@ def atomic_write_bytes(path, data):
     try:
         with os.fdopen(descriptor, 'wb') as stream:
             stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+            if sync:
+                stream.flush()
+                os.fsync(stream.fileno())
         replace_file(temporary, path)
     finally:
         try:
@@ -43,8 +44,8 @@ def atomic_write_bytes(path, data):
             pass
 
 
-def atomic_write_text(path, text):
-    atomic_write_bytes(path, text.encode('utf-8'))
+def atomic_write_text(path, text, *, sync=True):
+    atomic_write_bytes(path, text.encode('utf-8'), sync=sync)
 
 
 def read_json(path, default=None):
@@ -56,11 +57,11 @@ def read_json(path, default=None):
         return default or {}
 
 
-def write_json(path, value, *, indent=None):
-    atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=indent))
+def write_json(path, value, *, indent=None, sync=True):
+    atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=indent), sync=sync)
 
 
-def publish_if_changed(path, data):
+def publish_if_changed(path, data, *, sync=True):
     path = Path(path)
     try:
         if path.read_bytes() == data:
@@ -68,4 +69,4 @@ def publish_if_changed(path, data):
     except OSError as error:
         if not isinstance(error, FileNotFoundError) and not temporary_lock(error):
             raise
-    atomic_write_bytes(path, data)
+    atomic_write_bytes(path, data, sync=sync)

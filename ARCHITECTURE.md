@@ -44,7 +44,7 @@
 | `shiguangji/platforms/platform_accounts.py` / `shiguangji/platforms/platform_registry.py` | 输入校验、平台行为、账号信息；保留现有合集键 |
 | `windows_integration.py` / `shiguangji/system/windows_shortcuts.py` | 桌面入口与归属核对；通过 Windows Unicode Shell Link 接口创建、加载和读回快捷方式，不执行其目标 |
 | `shiguangji/collect/archive.py` / `shiguangji/collect/instagram_archive.py` | X / Instagram 采集编排；平台内容归属规则保持独立 |
-| `shiguangji/sources/archive_http.py` / `shiguangji/sources/source_http.py` | Wayback / 公开来源的请求、跳转校验、超时、预算与取消（共用 `cancellation.CancellableClient.check`） |
+| `shiguangji/sources/archive_http.py` / `shiguangji/sources/source_http.py` | Wayback / 公开来源的请求、跳转校验、超时、预算与取消（共用 `cancellation.py` 的 `CancellableClient`、Keep-Alive HTTPS 连接池、有界解压与 URL 校验） |
 | `shiguangji/core/archive_support.py` / `shiguangji/core/core_errors.py` | 无采集器依赖的公共函数、错误类型和错误分类 |
 | `shiguangji/media/media_download.py` / `shiguangji/media/media_files.py` | 流式下载、结构检查、摘要检查、原子发布、缓存验证 |
 | `shiguangji/media/media_inventory.py` | 只读按帖汇总明确视频 ID、封面、文件摘要重复记录；不更改原记录、下载状态或恢复调度 |
@@ -113,10 +113,10 @@ Python 测试和独立样例在 `tests/python/`；前端 DOM 行为测试在 `te
 
 Windows x64 便携包使用 `python build_portable.py` 构建；首次下载 `python-runtime.json` 固定的官方嵌入式 ZIP，核对 SHA256 后缓存到 `diagnostics/runtime-cache`。离线构建可传 `--runtime-zip 路径`。构建保留所有官方组件及许可，仅将 `python314._pth` 改为标准库、运行环境目录和应用根目录，不加载系统 PYTHONPATH、用户包或 site。运行文件放在 `python/`，与可写日志 `runtime/` 分开。根目录 `portable.json` 是来源记录和完整解压标志；缺失运行环境时启动脚本明确失败。便携包另命名为 `shiguangji-版本-windows-x64-portable.zip`，不会替换源码发布包。
 
-在 Windows 上执行 `python verify_portable.py diagnostics/releases/shiguangji-1.30.0-windows-x64-portable.zip` 进行实际启动验证。脚本先核对发布文件，再解压到临时中文带空格目录，移除 PATH 中的系统 Python，并设置无效 PYTHONHOME/PYTHONPATH。检查模块、SQLite 持久化、Windows 证书库、临时快捷方式读回、真实 HTTP 页面、包内 pythonw 后台、重复启动复用与正常停止/重启。测试只用临时数据和临时快捷方式，不注册用户桌面或协议，也不采集真实账号。此验证不等于在另一台全新电脑或 Windows 10 上实测。
+在 Windows 上执行 `python verify_portable.py diagnostics/releases/shiguangji-1.31.0-windows-x64-portable.zip` 进行实际启动验证。脚本先核对发布文件，再解压到临时中文带空格目录，移除 PATH 中的系统 Python，并设置无效 PYTHONHOME/PYTHONPATH。检查模块、SQLite 持久化、Windows 证书库、临时快捷方式读回、真实 HTTP 页面、包内 pythonw 后台、重复启动复用与正常停止/重启。测试只用临时数据和临时快捷方式，不注册用户桌面或协议，也不采集真实账号。此验证不等于在另一台全新电脑或 Windows 10 上实测。
 
 ```powershell
-python deploy_release.py diagnostics/releases/shiguangji-1.30.0.zip --target "C:\实际安装目录" --backup-root diagnostics/deploy-backups --port 8766
+python deploy_release.py diagnostics/releases/shiguangji-1.31.0.zip --target "C:\实际安装目录" --backup-root diagnostics/deploy-backups --port 8766
 ```
 
 升级时按安装目录中上一版的 `release.json` 找出新版不再包含的程序文件（仅限根目录 `.py`/`.pyw` 以及 `shiguangji/`、`static/` 下的代码与页面文件），先写入备份，待新文件全部校验通过后再删除；`collections/`、`runtime/`、`diagnostics/`、`tools/`、`python/`、FFmpeg、配置、文档和 `.cmd` 永不在清理范围内。没有 `release.json` 的老安装只按 `deploy_release.LEGACY_ROOT_MODULES`（1.28.2 及更早版本平铺在根目录的 52 个模块名）识别旧模块，且仅当新版已包含 `shiguangji/` 包时才清理。新增文件与删除的旧文件分别记入备份中 `rollback-files.json` 的 `added` 与 `removed`，升级失败时自动恢复被删除的文件。升级成功后再清理 `shiguangji/` 包内源文件已不存在的字节码（`__pycache__` 中的孤立 `.pyc` 与无源 `.pyc`，以及清空后的缓存目录）；字节码不进备份，回退只恢复源文件，Python 会重新编译，因此失败回退时不做这一步，也不影响回退能力；包外目录和用户数据不在范围内，删除失败的文件跳过。升级前检查服务归属和任务空闲；保存程序文件备份；温和停止旧后台，校验更新文件，按升级前状态恢复后台；失败时回退程序文件。不建立开机自启动，不覆盖 `collections/`。

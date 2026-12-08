@@ -7,11 +7,14 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit, parse_qs
+from shiguangji.core.archive_support import mapping
 from shiguangji.core.archive_urls import original_url  # re-exported for platform/source callers
 
 X_HOSTS = {"twitter.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com",
            "x.com", "www.x.com", "mobile.x.com", "m.x.com"}
 MEDIA_HOSTS = {"pbs.twimg.com", "video.twimg.com", "abs.twimg.com", "p.twimg.com"}
+IMAGE_EXT_RE = re.compile(r"\.(jpg|jpeg|png|gif|webp|avif)$", re.I)
+VIDEO_PREFIX_RE = re.compile(r"^(video\.twimg\.com/(?:ext_tw_video|amplify_video)/[0-9]+/)")
 TEXT_PRIORITY = {"public_metadata": 0, "metadata": 1, "html": 2, "json": 2, "json_ld": 2,
                  "extended_tweet": 3, "note_tweet": 4}
 GENERIC_DESCRIPTIONS = {
@@ -21,6 +24,13 @@ GENERIC_DESCRIPTIONS = {
     "age-restricted adult content", "sign in to x", "log in to twitter",
     "javascript is not available.",
 }
+
+def image_stem(key: str) -> str:
+    return IMAGE_EXT_RE.sub("", key)
+
+def video_prefix(key: str) -> str:
+    m = VIDEO_PREFIX_RE.match(key or "")
+    return m[1] if m else ""
 
 def username(value: str) -> str:
     value = original_url(value.strip())
@@ -93,7 +103,7 @@ def media_item(url: str, kind: str = "") -> dict | None:
     key = (u.hostname or "") + path
     variants = [url]
     if u.hostname == "pbs.twimg.com":
-        extension = re.search(r"\.(jpg|jpeg|png|gif|webp|avif)$", path, re.I)
+        extension = IMAGE_EXT_RE.search(path)
         fmt = parse_qs(u.query).get("format", [""])[0].lower() or (extension.group(1).lower() if extension else "")
         if fmt in {"jpg", "jpeg", "png", "gif", "webp", "avif"}:
             stem = path[:extension.start()] if extension else path
@@ -206,9 +216,6 @@ def walk_json(obj):
         for value in obj:
             yield from walk_json(value)
 
-def mapping(value):
-    return value if isinstance(value, dict) else {}
-
 def media_belongs_to_post(entry, pid):
     """Reject explicit foreign ownership after the enclosing author is verified.
 
@@ -228,23 +235,25 @@ def media_belongs_to_post(entry, pid):
     status = availability.get('status')
     return not status or (isinstance(status, str) and status.lower() == 'available')
 
-def api_v2_posts(payload, handle):
-    """Join each v2 envelope's authors and media by their explicit API IDs.
+def _variant_bitrate(variant):
+    try:
+        return max(0, int(variant.get("bit_rate") or variant.get("bitrate") or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
-    WARC resource records can contain API v2 JSON at an ordinary status URL.
-    Its includes arrays also contain quoted/replied-to authors and media, so
-    neither array order nor the enclosing capture URL establishes ownership.
-    """
+
+def _dict_items(value):
+    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
+
+def api_v2_posts(payload, handle):
+    """Join each v2 envelope's authors and media by their explicit API IDs."""
     for envelope in walk_json(payload):
-        includes = mapping(envelope.get("includes"))
-        data = envelope.get("data")
+        includes, data = mapping(envelope.get("includes")), envelope.get("data")
         users = includes.get("users")
         if not isinstance(users, list) or not isinstance(data, (dict, list)):
             continue
         authors, ambiguous = {}, set()
-        for user in users:
-            if not isinstance(user, dict):
-                continue
+        for user in _dict_items(users):
             uid, screen = str(user.get("id") or ""), str(user.get("username") or "").lower()
             if not uid.isdigit() or not re.fullmatch(r"[a-z0-9_]{1,15}", screen):
                 continue
@@ -253,67 +262,41 @@ def api_v2_posts(payload, handle):
                 ambiguous.add(uid)
             authors[uid] = identity
         media_by_key, ambiguous_media = {}, set()
-        for entry in includes.get("media", []) if isinstance(includes.get("media"), list) else []:
-            if not isinstance(entry, dict) or not isinstance(entry.get("media_key"), str):
-                continue
-            key = entry["media_key"]
-            if key in media_by_key and media_by_key[key] != entry:
-                ambiguous_media.add(key)
-            media_by_key[key] = entry
-        tweets = list(data) if isinstance(data, list) else [data]
-        if isinstance(includes.get("tweets"), list):
-            tweets.extend(includes["tweets"])
-        for tweet in tweets:
-            if not isinstance(tweet, dict):
-                continue
+        for entry in _dict_items(includes.get("media")):
+            if isinstance(entry.get("media_key"), str):
+                key = entry["media_key"]
+                if key in media_by_key and media_by_key[key] != entry:
+                    ambiguous_media.add(key)
+                media_by_key[key] = entry
+        tweets = (list(data) if isinstance(data, list) else [data]) + _dict_items(includes.get("tweets"))
+        for tweet in (t for t in tweets if isinstance(t, dict)):
             pid, uid = str(tweet.get("id") or ""), str(tweet.get("author_id") or "")
             if not pid.isdigit() or uid in ambiguous or authors.get(uid) != (handle.lower(), False) or tweet.get("withheld"):
                 continue
             p = blank_post(pid, handle)
-            p["author_ids"] = [uid]
-            p["observed_usernames"] = [handle]
+            p["author_ids"], p["observed_usernames"] = [uid], [handle]
             text, note = tweet.get("text"), mapping(tweet.get("note_tweet")).get("text")
             if isinstance(text, str) and text:
                 p["text"], p["text_source"] = html.unescape(text), "json"
             if isinstance(note, str) and note:
-                if p["text"] and p["text"] != html.unescape(note):
+                unescaped = html.unescape(note)
+                if p["text"] and p["text"] != unescaped:
                     p["text_versions"] = [p["text"]]
-                p["text"], p["text_source"] = html.unescape(note), "note_tweet"
-            date = iso_date(tweet.get("created_at"))
-            if date:
-                p["created_at"], p["date_source"] = date, "page"
-            refs = tweet.get("referenced_tweets")
-            retweet = isinstance(refs, list) and any(isinstance(ref, dict) and ref.get("type") == "retweeted" for ref in refs)
+                p["text"], p["text_source"] = unescaped, "note_tweet"
+            _dated(p, tweet.get("created_at"))
+            retweet = any(ref.get("type") == "retweeted" for ref in _dict_items(tweet.get("referenced_tweets")))
             attachments = mapping(tweet.get("attachments"))
             keys = attachments.get("media_keys")
-            # A repost may repeat the source's attachment keys. Its body is a
-            # target-authored record, but the source media belongs to that post.
-            borrowed = attachments.get("media_source_tweet")
-            if not retweet and not borrowed and isinstance(keys, list):
+            if not retweet and not attachments.get("media_source_tweet") and isinstance(keys, list):
                 for key in dict.fromkeys(k for k in keys if isinstance(k, str)):
                     entry = media_by_key.get(key)
                     if not entry or key in ambiguous_media or not media_belongs_to_post(entry, pid):
                         continue
                     kind = entry.get("type")
-                    urls = []
-                    if kind == "photo":
-                        urls.append(entry.get("url"))
-                    elif kind in {"video", "animated_gif"}:
-                        urls.append(entry.get("preview_image_url"))
-                        variants = entry.get("variants")
-                        if isinstance(variants, list):
-                            def bitrate(variant):
-                                try:
-                                    return max(0, int(variant.get("bit_rate") or variant.get("bitrate") or 0))
-                                except (TypeError, ValueError, OverflowError):
-                                    return 0
-                            variants = sorted((v for v in variants if isinstance(v, dict)), key=bitrate, reverse=True)
-                            urls.extend(v.get("url") for v in variants)
-                    for url in urls:
-                        if isinstance(url, str):
-                            media = media_item(url)
-                            if media:
-                                p["media"].append(media)
+                    urls = ([entry.get("url")] if kind == "photo" else
+                            [entry.get("preview_image_url"), *(v.get("url") for v in sorted(_dict_items(entry.get("variants")), key=_variant_bitrate, reverse=True))]
+                            if kind in {"video", "animated_gif"} else [])
+                    _attach(p, [u for u in urls if isinstance(u, str)])
             if p["text"] or p["media"]:
                 yield p
 
@@ -353,11 +336,7 @@ def _permalink_posts(page, nodes, target_pid):
     if target_pid:
         page.add(blank_post(target_pid, page.handle))
     for n in nodes:
-        if "href" not in n.attrs:
-            continue
-        href = page.link(n.attrs.get("href", ""))
-        pid = post_id(href, page.handle)
-        if pid:
+        if "href" in n.attrs and (pid := post_id(page.link(n.attrs["href"]), page.handle)):
             page.add(blank_post(pid, page.handle))
 
 
@@ -365,9 +344,10 @@ def _in_container(x, container):
     """False for nodes inside a quoted post or a nested post container."""
     ancestor = x
     while ancestor is not container and ancestor:
-        if ancestor.has_class("QuoteTweet") or ancestor.has_class("quoted-tweet") or ancestor.attrs.get("data-testid") == "quoteTweet" or (ancestor.tag == "div" and ancestor.attrs.get("role") == "link"):
-            return False
-        if ancestor.attrs.get("data-tweet-id") or ancestor.tag == "article":
+        if (ancestor.has_class("QuoteTweet") or ancestor.has_class("quoted-tweet")
+                or ancestor.attrs.get("data-testid") == "quoteTweet"
+                or (ancestor.tag == "div" and ancestor.attrs.get("role") == "link")
+                or ancestor.attrs.get("data-tweet-id") or ancestor.tag == "article"):
             return False
         ancestor = ancestor.parent
     return True
@@ -377,8 +357,7 @@ def _html_container_posts(page, nodes):
     """Legacy Twitter cards, mobile tables, and server-rendered modern articles."""
     handle, link = page.handle, page.link
     for n in nodes:
-        is_container = n.attrs.get("data-tweet-id") or n.has_class("tweet") or n.tag == "article"
-        if not is_container:
+        if not (n.attrs.get("data-tweet-id") or n.has_class("tweet") or n.tag == "article"):
             continue
         descendants = [x for x in n.walk() if _in_container(x, n)]
         screen = n.attrs.get("data-screen-name", "").lower()
@@ -387,34 +366,27 @@ def _html_container_posts(page, nodes):
             continue
         if not (pid.isdigit() and screen == handle):
             # The first status permalink identifies the article; quoted posts/replies must not own it.
-            links = [(post_id(link(x.attrs.get("href", ""))),
-                      post_id(link(x.attrs.get("href", "")), handle)) for x in descendants if x.tag == "a"]
-            first = next((pair for pair in links if pair[0]), ("", ""))
-            pid = first[1]
+            links = [(post_id(u), post_id(u, handle)) for x in descendants if x.tag == "a" and (u := link(x.attrs.get("href", "")))]
+            pid = next((pair for pair in links if pair[0]), ("", ""))[1]
         if not pid:
             continue
         p = blank_post(pid, handle)
-        uid = n.attrs.get("data-user-id", "")
-        if uid.isdigit():
-            p["author_ids"] = [uid]
-            p["observed_usernames"] = [handle]
-        textnode = next((x for x in descendants if x.has_class("tweet-text") or x.attrs.get("data-testid") == "tweetText" or x.has_class("js-tweet-text")), None)
-        if textnode:
-            p["text"] = textnode.text().strip()
-            p["text_source"] = "html"
+        if (uid := n.attrs.get("data-user-id", "")).isdigit():
+            p["author_ids"], p["observed_usernames"] = [uid], [handle]
+        if textnode := next((x for x in descendants if x.has_class("tweet-text") or x.attrs.get("data-testid") == "tweetText" or x.has_class("js-tweet-text")), None):
+            p["text"], p["text_source"] = textnode.text().strip(), "html"
         for x in descendants:
             if x.tag == "time" or "data-time" in x.attrs or "data-time-ms" in x.attrs:
                 _dated(p, x.attrs.get("datetime") or x.attrs.get("data-time-ms") or x.attrs.get("data-time"))
-        _attach(p, [link(x.attrs[k]) for x in descendants for k in ("src", "data-image-url", "poster", "data-src", "data-video-url", "data-full-url", "href") if k in x.attrs])
-        for x in descendants:
             for srcset in (x.attrs.get("srcset", ""), x.attrs.get("data-srcset", "")):
-                _attach(p, [link(candidate.strip().split()[0]) for candidate in srcset.split(",") if candidate.strip()])
+                _attach(p, [link(c.strip().split()[0]) for c in srcset.split(",") if c.strip()])
+        _attach(p, [link(x.attrs[k]) for x in descendants for k in ("src", "data-image-url", "poster", "data-src", "data-video-url", "data-full-url", "href") if k in x.attrs])
         page.add(p)
 
 
 def _json_payloads(source, nodes):
     """Raw API JSON and JSON script blocks (including GraphQL legacy objects)."""
-    payloads = []
+    payloads, decoder = [], json.JSONDecoder()
     try:
         payloads.append(json.loads(source))
     except (ValueError, RecursionError):
@@ -423,13 +395,10 @@ def _json_payloads(source, nodes):
         if n.tag != "script":
             continue
         raw = "".join(x for x in n.children if isinstance(x, str)).strip()
-        candidates = [raw]
         m = re.match(r"(?:window\.)?__[A-Z_]+__\s*=\s*", raw)
-        if m:
-            candidates.append(raw[m.end():])
-        for candidate in candidates:
+        for candidate in ([raw, raw[m.end():]] if m else [raw]):
             try:
-                payloads.append(json.JSONDecoder().raw_decode(candidate)[0])
+                payloads.append(decoder.raw_decode(candidate)[0])
                 break
             except (ValueError, RecursionError):
                 continue
@@ -461,13 +430,6 @@ def _json_ld_post(page, obj):
             for entry in media if isinstance(media, list) else [media]:
                 _attach(p, [entry if isinstance(entry, str) else mapping(entry).get("contentUrl", "")])
         page.add(p)
-
-
-def _variant_bitrate(variant):
-    try:
-        return max(0, int(variant.get("bitrate") or 0))
-    except (ValueError, TypeError, OverflowError):
-        return 0
 
 
 def _legacy_tweet_post(page, obj, users):

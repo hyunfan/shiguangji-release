@@ -1,6 +1,5 @@
 """POST routes. Each handler is ``handler(env, body)`` and returns ``None`` for
-``{"ok": true}`` or a ``(payload, status)`` pair. Errors are raised and mapped by
-``shiguangji.web.handler``. ``env`` is the application module; see ``shiguangji.web``.
+``{"ok": true}`` or a ``(payload, status)`` pair.
 """
 from shiguangji.platforms.platform_accounts import account_input, collection_key as username, is_instagram
 from shiguangji.storage.collection_lock import CollectionBusy, collection_lock
@@ -8,8 +7,7 @@ from shiguangji.platforms.account_identity import Catalog
 from shiguangji.tasks.task_queue import OPEN as QUEUE_OPEN, parse_handles
 
 QUEUE_PREFIX = '/api/queue/'
-MAX_BODY = 8192
-MAX_QUEUE_BODY = 65536
+MAX_BODY, MAX_QUEUE_BODY = 8192, 65536
 
 
 def body_limit(path):
@@ -17,23 +15,24 @@ def body_limit(path):
 
 
 def reliability(env, body):
-    return {'ok':True,'reliability':env.save_settings(env.TASKS.base,body)}, 200
+    return {'ok': True, 'reliability': env.save_settings(env.TASKS.base, body)}, 200
 
 
 def storage_settings(env, body):
-    return {'ok':True,'storage':env.storage_service().configure(body)}, 200
+    return {'ok': True, 'storage': env.storage_service().configure(body)}, 200
 
 
 def storage_action(env, body):
     if env.TASKS.job.get('running') or env.TASKS.stopping.is_set():
         raise ValueError('请等待采集保存结束，或暂停任务后再管理空间。')
-    if body.get('operation')=='cleanup' and body.get('confirm_zip_only') is not True:
+    op = body.get('operation')
+    if op == 'cleanup' and body.get('confirm_zip_only') is not True:
         raise ValueError('请核对 ZIP 清理清单后确认。')
-    if body.get('operation')=='offload_local' and body.get('confirm_offload_local') is not True:
+    if op == 'offload_local' and body.get('confirm_offload_local') is not True:
         raise ValueError('请确认释放已备份到网盘的本地文件。')
-    result = env.storage_service().submit(body.get('operation'),handle=body.get('username',''),
-        plan_id=body.get('plan_id',''),all_exports=body.get('all_exports') is True)
-    return {'ok':True,'storage':result}, 200
+    result = env.storage_service().submit(op, handle=body.get('username', ''),
+                                          plan_id=body.get('plan_id', ''), all_exports=body.get('all_exports') is True)
+    return {'ok': True, 'storage': result}, 200
 
 
 def cloud_backup(env, body):
@@ -52,19 +51,12 @@ def cloud_backup_sync(env, body):
 
 
 def history_retry(env, body):
-    result = env.TASKS.retry_history(body.get('id'), env.collect_options(body))
-    return {'ok':True, **result}, 200
+    return {'ok': True, **env.TASKS.retry_history(body.get('id'), env.collect_options(body))}, 200
 
 
 def queue_add(env, queue, body):
-    tasks = env.TASKS
-    handles = [env.canonical_handle(tasks.base, h) for h in parse_handles(body.get('usernames'), body.get('platform','x'))]
-    options = env.collect_options({**body, 'mode':'full', 'auto_continue':True})
-    return queue.add(handles, options, body.get('request_id',''))
-
-
-def queue_pause(env, queue, body):
-    env.TASKS.pause_queue()
+    handles = [env.canonical_handle(env.TASKS.base, h) for h in parse_handles(body.get('usernames'), body.get('platform', 'x'))]
+    return queue.add(handles, env.collect_options({**body, 'mode': 'full', 'auto_continue': True}), body.get('request_id', ''))
 
 
 def queue_resume(env, queue, body):
@@ -73,22 +65,12 @@ def queue_resume(env, queue, body):
     queue.resume()
 
 
-def queue_remove(env, queue, body):
-    env.TASKS.task_history()
-    queue.remove(body.get('id'))
-
-
-def queue_clear_finished(env, queue, body):
-    env.TASKS.task_history()
-    queue.clear_finished()
-
-
 QUEUE_ACTIONS = {
     'add': queue_add,
-    'pause': queue_pause,
+    'pause': lambda env, q, b: env.TASKS.pause_queue(),
     'resume': queue_resume,
-    'remove': queue_remove,
-    'clear-finished': queue_clear_finished,
+    'remove': lambda env, q, b: (env.TASKS.task_history(), q.remove(b.get('id')))[1],
+    'clear-finished': lambda env, q, b: (env.TASKS.task_history(), q.clear_finished())[1],
 }
 
 
@@ -100,10 +82,10 @@ def queue_action(env, path, body):
         queue = tasks.task_queue()
         action = QUEUE_ACTIONS.get(path[len(QUEUE_PREFIX):])
         if action is None:
-            return {'error':'未找到队列操作。'}, 404
+            return {'error': '未找到队列操作。'}, 404
         result = action(env, queue, body) or {}
         tasks.advance_queue()
-        return {'ok':True, **result, 'queue':queue.public()}, 200
+        return {'ok': True, **result, 'queue': queue.public()}, 200
 
 
 def pause(env, body):
@@ -137,7 +119,7 @@ def delete(env, body):
         raise ValueError('请确认要删除的博主后再操作。')
     with tasks.lock:
         if any(i['username'] == handle and i['state'] in QUEUE_OPEN for i in tasks.task_queue().data['items']):
-            return {'error':'该博主仍在队列中，请先从队列移除，再删除合集。'}, 409
+            return {'error': '该博主仍在队列中，请先从队列移除，再删除合集。'}, 409
         if tasks.job.get('running') and tasks.job.get('username') == handle:
             return {'error': '该博主正在整理，请先暂停并等待保存完成，再删除。'}, 409
         history = tasks.task_history()
@@ -162,9 +144,10 @@ def start_or_zip(env, body, zip_only):
     options = env.collect_options(body)
     if is_instagram(handle) and options["mode"] == "identity":
         raise ValueError("Instagram 暂不支持自动关联历史用户名。")
-    if options["mode"] in {"repair","rescue"} and not (tasks.base / handle / "manifest.json").exists():
+    has_manifest = (tasks.base / handle / "manifest.json").exists()
+    if options["mode"] in {"repair", "rescue"} and not has_manifest:
         raise ValueError("请先进行一次完整整理，再补全已有合集。")
-    if zip_only and not (tasks.base / handle / "manifest.json").exists():
+    if zip_only and not has_manifest:
         raise ValueError("请先整理该用户的存档。")
     with tasks.lock:
         queue = tasks.task_queue()
@@ -174,14 +157,6 @@ def start_or_zip(env, body, zip_only):
             tasks.advance_queue()
         else:
             tasks.start(handle, options, zip_only)
-
-
-def start(env, body):
-    return start_or_zip(env, body, False)
-
-
-def zip_collection(env, body):
-    return start_or_zip(env, body, True)
 
 
 ROUTES = {
@@ -194,13 +169,12 @@ ROUTES = {
     '/api/pause': pause,
     '/api/identity': identity,
     '/api/delete': delete,
-    '/api/start': start,
-    '/api/zip': zip_collection,
+    '/api/start': lambda env, body: start_or_zip(env, body, False),
+    '/api/zip': lambda env, body: start_or_zip(env, body, True),
 }
 
 
 def dispatch(env, path, body):
-    """Run the POST route for ``path`` (the raw request target, as before the split)."""
     if path in ROUTES:
         return ROUTES[path](env, body)
     if path.startswith(QUEUE_PREFIX):

@@ -4,6 +4,7 @@ Pure data in, data out, so the storage tier can embed the summary in exported
 manifests without importing the tasks tier. shiguangji.tasks.task_status re-exports it.
 """
 from __future__ import annotations
+from shiguangji.core.archive_support import mapping
 
 STATES = {'idle', 'running', 'pausing', 'finalizing', 'paused', 'finished', 'failed', 'interrupted', 'unknown'}
 LIMITS = {'time_limit', 'request_limit', 'source_limit', 'session_limit', 'batch_limit', 'storage_low'}
@@ -29,37 +30,28 @@ REASONS = {
 }
 
 
-def mapping(value):
-    return value if isinstance(value, dict) else {}
-
-
 def number(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
 def result(counts, scope='partial'):
     posts, media, saved = (number(counts.get(k)) for k in ('posts', 'media', 'saved'))
-    text = number(counts.get('text'))
     if not posts:
         return 'none', '本轮未发现帖子' if scope == 'complete' else '尚未发现帖子'
     if media and not saved:
         return 'no_media', '尚未恢复媒体'
-    missing = max(0, media - saved)
-    if missing or number(counts.get('text_missing')) or text < posts:
+    if max(0, media - saved) or number(counts.get('text_missing')) or number(counts.get('text')) < posts:
         return 'partial', '部分恢复'
     return 'all_known', '已发现内容已恢复'
 
 
 def summary(value, *, running=None, alias=None):
     value = mapping(value)
-    last = mapping(value.get('last_run'))
+    last, counts = mapping(value.get('last_run')), mapping(value.get('counts'))
     stored = mapping(value.get('task_summary')) or mapping(last.get('task_summary'))
-    counts = mapping(value.get('counts'))
     automatic = mapping(value.get('automatic')) or mapping(last.get('automatic'))
-    batch = mapping(value.get('batch')) or mapping(last.get('batch'))
-    alias = mapping(alias if alias is not None else value.get('alias_discovery',
-                    mapping(value.get('identity')).get('search', stored.get('alias_discovery', {}))))
-    options = mapping(last.get('options'))
+    batch, options = mapping(value.get('batch')) or mapping(last.get('batch')), mapping(last.get('options'))
+    alias = mapping(alias if alias is not None else value.get('alias_discovery', mapping(value.get('identity')).get('search', stored.get('alias_discovery', {}))))
     mode = value.get('mode') or options.get('mode') or stored.get('mode') or 'full'
     if mode == 'zip':
         mode = stored.get('mode') or options.get('mode') or 'full'
@@ -67,30 +59,19 @@ def summary(value, *, running=None, alias=None):
     scope = mapping(value.get('scope')) or mapping(last.get('scope'))
     pending = bool(value.get('work_pending', scope.get('pending', False)))
     if 'pending' not in scope and 'work_pending' not in value:
-        pending = number(counts.get('parsed')) < number(counts.get('captures'))
-        pending |= bool(counts.get('local_alias_pending'))
+        pending = number(counts.get('parsed')) < number(counts.get('captures')) or bool(counts.get('local_alias_pending'))
         if mode not in {'repair', 'rescue', 'identity'}:
-            pending |= bool(counts.get('identity_pending') or counts.get('alias_search_pending')
-                            or alias.get('pending_items'))
-            if options.get('multi_source'):pending |= bool(counts.get('text_recovery_pending'))
+            pending |= bool(counts.get('identity_pending') or counts.get('alias_search_pending') or alias.get('pending_items') or (options.get('multi_source') and counts.get('text_recovery_pending')))
         if mode not in {'discover', 'identity'}:
-            pending |= bool(counts.get('media_retry_pending'))
-            if options.get('multi_source') or mode == 'rescue':
-                pending |= bool(counts.get('source_retry_pending'))
-                if options.get('common_crawl', True):
-                    pending |= bool(counts.get('cc_pending'))
+            pending |= bool(counts.get('media_retry_pending') or ((options.get('multi_source') or mode == 'rescue') and (counts.get('source_retry_pending') or (options.get('common_crawl', True) and counts.get('cc_pending')))))
     failed_checks = bool(value.get('errors') or scope.get('failed_sources'))
     if mode not in {'repair', 'rescue', 'identity'}:
-        failed_checks |= bool(alias.get('failed_items', alias.get('errors', 0)))
-        failed_checks |= alias.get('state') == 'blocked' or alias.get('status') in {'no_id', 'conflict'}
+        failed_checks |= bool(alias.get('failed_items', alias.get('errors', 0))) or alias.get('state') == 'blocked' or alias.get('status') in {'no_id', 'conflict'}
         pending |= alias.get('state') in {'running', 'pending'}
     code = (automatic.get('stop_code') if automatic.get('enabled') else batch.get('stop_code')) or ''
-    state, reason = 'unknown', 'unrecorded'
-    status = value.get('status', '')
+    state, reason, status = 'unknown', 'unrecorded', value.get('status', '')
     if active or (status == 'running' and value.get('stage') == 'external'):
-        state = ('finalizing' if value.get('stage') in {'export', 'zip', 'backup', 'done'} else
-                 'pausing' if value.get('pause_requested') else 'running')
-        reason = ''
+        state, reason = ('finalizing' if value.get('stage') in {'export', 'zip', 'backup', 'done'} else 'pausing' if value.get('pause_requested') else 'running'), ''
     elif value.get('interrupted') or status == 'running':
         state, reason = 'interrupted', 'process_lost'
     elif status == 'failed':
@@ -99,50 +80,41 @@ def summary(value, *, running=None, alias=None):
         state, reason = stored['state'], stored.get('reason', 'unrecorded')
     elif code == 'user_pause' or code in LIMITS:
         state, reason = 'paused', code
-    elif code in {'no_progress', 'no_new_media'}:
-        state, reason = 'finished', code
-    elif code in {'retry_cooldown', 'retry_limit'}:
+    elif code in {'no_progress', 'no_new_media', 'retry_cooldown', 'retry_limit'}:
         state, reason = 'finished', code
     elif status in {'complete', 'partial'} or code == 'pass_finished':
         state = 'finished'
-        reason = 'identity_unverified' if alias.get('state') == 'blocked' and mode in {'full','discover'} else 'sources_unavailable' if pending or failed_checks else 'scope_checked'
+        reason = 'identity_unverified' if alias.get('state') == 'blocked' and mode in {'full', 'discover'} else 'sources_unavailable' if pending or failed_checks else 'scope_checked'
     elif status == 'idle':
         state, reason = 'idle', ''
     cooldown = mapping(value.get('retry_policy') or last.get('retry_policy'))
     if state == 'finished' and reason != 'retry_limit' and number(cooldown.get('waiting')):
         reason = 'retry_cooldown'
-    scope_status = 'complete' if state == 'finished' and reason == 'scope_checked' else 'partial'
-    if state == 'unknown':
-        scope_status = 'unknown'
+    scope_status = 'unknown' if state == 'unknown' else ('complete' if state == 'finished' and reason == 'scope_checked' else 'partial')
     result_status, result_label = result(counts, scope_status)
-    labels = {'idle':'等待开始', 'running':'正在查找', 'pausing':'正在暂停并保存',
-              'finalizing':'正在保存与打包', 'paused':'已暂停，等待继续',
-              'finished':'本轮查找完成' if scope_status == 'complete' else '本轮已结束',
-              'failed':'ZIP 生成失败' if reason == 'zip_failed' else '任务失败',
-              'interrupted':'任务意外中断', 'unknown':'已停止，结束原因未记录'}
+    labels = {'idle': '等待开始', 'running': '正在查找', 'pausing': '正在暂停并保存', 'finalizing': '正在保存与打包', 'paused': '已暂停，等待继续',
+              'finished': '本轮查找完成' if scope_status == 'complete' else '本轮已结束',
+              'failed': 'ZIP 生成失败' if reason == 'zip_failed' else '任务失败', 'interrupted': '任务意外中断', 'unknown': '已停止，结束原因未记录'}
     if state == 'finished' and mode in {'identity', 'discover', 'repair', 'rescue'}:
-        labels[state] += {'identity':'（仅核对用户名）', 'discover':'（仅查找帖子）',
-                          'repair':'（仅补全已有媒体）', 'rescue':'（多来源恢复）'}[mode]
-    tone = ('info' if state in {'running','pausing','finalizing'} else 'success' if scope_status == 'complete'
-            else 'danger' if state in {'failed','interrupted'} else 'neutral' if state in {'unknown','idle'} else 'warning')
-    reason_text = REASONS.get(reason, '')
-    if state == 'running':
-        reason_text = '准备自动继续下一批。' if value.get('stage') == 'between_batches' else '正在执行当前步骤；可随时暂停并保存。'
-    elif state == 'pausing':
-        reason_text = '正在结束当前请求并保存，请等待保存完成。'
-    elif state == 'finalizing':
-        reason_text = '正在发布结果和下载合集，请等待保存完成。'
+        labels[state] += {'identity': '（仅核对用户名）', 'discover': '（仅查找帖子）', 'repair': '（仅补全已有媒体）', 'rescue': '（多来源恢复）'}[mode]
+    tone = ('info' if state in {'running', 'pausing', 'finalizing'} else 'success' if scope_status == 'complete'
+            else 'danger' if state in {'failed', 'interrupted'} else 'neutral' if state in {'unknown', 'idle'} else 'warning')
+    reason_text = (
+        ('准备自动继续下一批。' if value.get('stage') == 'between_batches' else '正在执行当前步骤；可随时暂停并保存。') if state == 'running' else
+        '正在结束当前请求并保存，请等待保存完成。' if state == 'pausing' else
+        '正在发布结果和下载合集，请等待保存完成。' if state == 'finalizing' else REASONS.get(reason, '')
+    )
     if state == 'finished' and scope_status != 'complete' and (pending or failed_checks):
         reason_text += ' 部分来源仍待检查或重试。'
-    return {'schema_version':1, 'run_id':str(value.get('run_id') or last.get('run_id') or stored.get('run_id') or ''),
-            'state':state, 'reason':reason, 'label':labels[state], 'tone':tone, 'reason_text':reason_text,
-            'scope_status':scope_status, 'result_status':result_status, 'result_label':result_label,
-            'counts':dict(counts), 'alias_discovery':dict(alias),
-            'next_retry_at':'' if reason == 'retry_limit' else automatic.get('next_retry_at') or cooldown.get('next_retry_at', ''),
-            'automatic_retry':bool(state=='finished' and reason=='retry_cooldown' and automatic.get('enabled') and code=='retry_cooldown'),
-            'finished_at':(stored.get('finished_at') or value.get('finished_at') or '')
-                          if state not in {'running', 'pausing', 'finalizing', 'idle'} else '',
-            'can_continue':state in {'paused','finished','failed','interrupted','unknown'},
-            'recommended_action':'rebuild_zip' if reason == 'zip_failed' else
-                'continue' if reason == 'retry_limit' or state in {'paused','interrupted','failed'} else 'browse',
-            'mode':mode}
+    return {
+        'schema_version': 1, 'run_id': str(value.get('run_id') or last.get('run_id') or stored.get('run_id') or ''),
+        'state': state, 'reason': reason, 'label': labels[state], 'tone': tone, 'reason_text': reason_text,
+        'scope_status': scope_status, 'result_status': result_status, 'result_label': result_label,
+        'counts': dict(counts), 'alias_discovery': dict(alias),
+        'next_retry_at': '' if reason == 'retry_limit' else automatic.get('next_retry_at') or cooldown.get('next_retry_at', ''),
+        'automatic_retry': bool(state == 'finished' and reason == 'retry_cooldown' and automatic.get('enabled') and code == 'retry_cooldown'),
+        'finished_at': (stored.get('finished_at') or value.get('finished_at') or '') if state not in {'running', 'pausing', 'finalizing', 'idle'} else '',
+        'can_continue': state in {'paused', 'finished', 'failed', 'interrupted', 'unknown'},
+        'recommended_action': 'rebuild_zip' if reason == 'zip_failed' else 'continue' if reason == 'retry_limit' or state in {'paused', 'interrupted', 'failed'} else 'browse',
+        'mode': mode,
+    }

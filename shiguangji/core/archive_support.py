@@ -19,6 +19,18 @@ CDX_SUCCESS_FILTER = "statuscode:(200|-)"
 def now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
+
+def mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def age_seconds(iso_text):
+    return (datetime.now(timezone.utc) - datetime.fromisoformat(str(iso_text).replace("Z", "+00:00"))).total_seconds()
+
+
+def raw_snapshot_name(timestamp, original):
+    return hashlib.sha256((timestamp + original).encode()).hexdigest()[:24] + ".txt"
+
 def neighboring_handle(url, handle):
     """Suggest a CDX prefix neighbor without ever treating it as this owner."""
     try:

@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 import webbrowser
-from urllib.request import build_opener, ProxyHandler
+from urllib.request import ProxyHandler, build_opener
 from shiguangji.core.atomic_io import atomic_write_text
 
 ROOT = Path(__file__).resolve().parent
@@ -33,11 +33,14 @@ def state_path(root, port):
     return runtime(root) / f"background-{port}.json"
 
 
+def _same_root(value, root):
+    return value == str(Path(root).resolve())
+
+
 def read_state(root, port):
     try:
         data = json.loads(state_path(root, port).read_text(encoding="utf-8"))
-        if (isinstance(data, dict) and data.get("port") == port
-                and data.get("root") == str(Path(root).resolve())
+        if (isinstance(data, dict) and data.get("port") == port and _same_root(data.get("root"), root)
                 and re.fullmatch(r"[a-f0-9]{32}", str(data.get("session", "")))):
             return data
     except (OSError, ValueError):
@@ -46,16 +49,14 @@ def read_state(root, port):
 
 
 def write_state(root, port, data):
-    path = state_path(root, port)
-    atomic_write_text(path, json.dumps(data, ensure_ascii=False))
+    atomic_write_text(state_path(root, port), json.dumps(data, ensure_ascii=False))
 
 
 def active_port(root):
     try:
         data = json.loads((runtime(root) / "active-port.json").read_text(encoding="utf-8"))
         port = data.get("port")
-        if (type(port) is int and 1 <= port <= 65535
-                and data.get("root") == str(Path(root).resolve())):
+        if type(port) is int and 1 <= port <= 65535 and _same_root(data.get("root"), root):
             return port
     except (OSError, ValueError, AttributeError):
         pass
@@ -63,8 +64,7 @@ def active_port(root):
 
 
 def remember_port(root, port):
-    path = runtime(root) / "active-port.json"
-    atomic_write_text(path, json.dumps({"root": str(Path(root).resolve()), "port": port}))
+    atomic_write_text(runtime(root) / "active-port.json", json.dumps({"root": str(Path(root).resolve()), "port": port}))
 
 
 def bind_error(port):
@@ -86,7 +86,6 @@ def start_automatic(root=ROOT):
         try:
             health = start_background(root, port)
         except BackgroundExitError:
-            # A timeout may mean a live server is still initializing: never fallback on it.
             reason = bind_error(port) if port == 8765 else None
             if reason is None:
                 raise
@@ -95,8 +94,7 @@ def start_automatic(root=ROOT):
             health = start_background(root, port)
         if isinstance(health, dict):
             expected = os.path.normcase(str(Path(root).resolve() / "collections"))
-            actual = health.get("data_dir")
-            if actual and os.path.normcase(str(actual)) != expected:
+            if (actual := health.get("data_dir")) and os.path.normcase(str(actual)) != expected:
                 raise RuntimeError(f"Port {port} is serving another library folder: {actual}. No collection was moved or changed.")
             remember_port(root, port)
         return port
@@ -105,8 +103,7 @@ def start_automatic(root=ROOT):
 def ping(port):
     """Use loopback directly, never the system HTTP proxy."""
     try:
-        opener = build_opener(ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{port}/api/state", timeout=1) as response:
+        with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/api/state", timeout=1) as response:
             value = json.loads(response.read(1024 * 1024))
         return value if isinstance(value, dict) and value.get("app") == "x-wayback-library" else None
     except (OSError, ValueError):
@@ -132,9 +129,9 @@ def launch_lock(root, port, timeout=45):
                     import fcntl
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except OSError:
+            except OSError as error:
                 if time.monotonic() >= deadline:
-                    raise RuntimeError("Another launcher is still starting. See runtime/launcher.log.")
+                    raise RuntimeError("Another launcher is still starting. See runtime/launcher.log.") from error
                 time.sleep(0.15)
         try:
             yield
@@ -148,18 +145,14 @@ def launch_lock(root, port, timeout=45):
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def spawn_server(root, port, session, recovery_run=''):
+def _detached_spawn(root, *, with_env=False):
     executable = Path(sys.executable)
+    options = {"cwd": str(root), "stdin": subprocess.DEVNULL, "close_fds": True}
+    if with_env:
+        options["env"] = dict(os.environ, PYTHONUTF8="1", PYTHONUNBUFFERED="1")
     if os.name == "nt":
-        windowless = executable.with_name("pythonw.exe")
-        if windowless.is_file():
+        if (windowless := executable.with_name("pythonw.exe")).is_file():
             executable = windowless
-    command = [str(executable), "-X", "utf8", "-u", str(Path(root) / "app.py"),
-               "--port", str(port), "--background-token", session]
-    if recovery_run:command += ['--recover-queue-run', recovery_run]
-    options = {"cwd": str(root), "stdin": subprocess.DEVNULL, "close_fds": True,
-               "env": dict(os.environ, PYTHONUTF8="1", PYTHONUNBUFFERED="1")}
-    if os.name == "nt":
         options["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -167,6 +160,13 @@ def spawn_server(root, port, session, recovery_run=''):
         options["startupinfo"] = startup
     else:
         options["start_new_session"] = True
+    return str(executable), options
+
+
+def spawn_server(root, port, session, recovery_run=''):
+    executable, options = _detached_spawn(root, with_env=True)
+    command = [executable, "-X", "utf8", "-u", str(Path(root) / "app.py"), "--port", str(port), "--background-token", session,
+               *(["--recover-queue-run", recovery_run] if recovery_run else [])]
     log_path = runtime(root) / f"server-{port}.log"
     from shiguangji.storage.storage_guard import rotate_log
     rotate_log(log_path)
@@ -176,20 +176,16 @@ def spawn_server(root, port, session, recovery_run=''):
 
 
 def ensure_guard(root, port):
-    state = read_state(root, port) or {}
-    script = Path(root)/'supervisor.py'
-    if state.get('state') != 'ready' or not script.is_file():return
+    state, script = read_state(root, port) or {}, Path(root) / 'supervisor.py'
+    if state.get('state') != 'ready' or not script.is_file():
+        return
     from supervisor import guard_status
-    if guard_status(root,port).get('state') == 'watching':return
-    executable = Path(sys.executable)
-    options = {'cwd':str(root), 'stdin':subprocess.DEVNULL, 'stdout':subprocess.DEVNULL, 'stderr':subprocess.DEVNULL, 'close_fds':True}
-    if os.name == 'nt':
-        if executable.with_name('pythonw.exe').is_file():executable=executable.with_name('pythonw.exe')
-        options['creationflags'] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        startup=subprocess.STARTUPINFO();startup.dwFlags|=subprocess.STARTF_USESHOWWINDOW;startup.wShowWindow=subprocess.SW_HIDE
-        options['startupinfo']=startup
-    else:options['start_new_session']=True
-    subprocess.Popen([str(executable),'-X','utf8',str(script),'--port',str(port),'--session',state['session'],'--pid',str(state['pid'])],**options)
+    if guard_status(root, port).get('state') == 'watching':
+        return
+    executable, options = _detached_spawn(root)
+    subprocess.Popen([executable, '-X', 'utf8', str(script), '--port', str(port),
+                      '--session', state['session'], '--pid', str(state['pid'])],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
 
 
 def start_background(root=ROOT, port=8765, timeout=35, *, supervised=True, recovery_run=''):
@@ -197,9 +193,9 @@ def start_background(root=ROOT, port=8765, timeout=35, *, supervised=True, recov
     if not (root / "app.py").is_file():
         raise RuntimeError("app.py was not found. Extract the entire ZIP before starting.")
     with launch_lock(root, port):
-        existing = ping(port)
-        if existing:
-            if supervised:ensure_guard(root, port)
+        if existing := ping(port):
+            if supervised:
+                ensure_guard(root, port)
             print(f"X Wayback Library is already running: http://127.0.0.1:{port}")
             if existing.get("data_dir"):
                 print(f"Existing library folder: {existing['data_dir']}")
@@ -209,24 +205,18 @@ def start_background(root=ROOT, port=8765, timeout=35, *, supervised=True, recov
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             state = read_state(root, port)
-            if (state and state.get("session") == session and state.get("pid") == child.pid
-                    and state.get("state") == "ready"):
-                health = ping(port)
-                if health:
-                    if supervised:ensure_guard(root, port)
+            if state and state.get("session") == session and state.get("pid") == child.pid and state.get("state") == "ready":
+                if health := ping(port):
+                    if supervised:
+                        ensure_guard(root, port)
                     print(f"Running in background: http://127.0.0.1:{port}")
                     print("You may close this window and the browser. Collection continues in the background.")
                     return health
-            code = child.poll()
-            if code is not None:
-                # A separate copy may have won the port race. Reuse it only if it identifies itself.
-                if code == 0:
-                    existing = ping(port)
-                    if existing:
-                        return existing
+            if (code := child.poll()) is not None:
+                if code == 0 and (existing := ping(port)):
+                    return existing
                 raise BackgroundExitError(f"The background server exited with code {code}. See {runtime(root) / f'server-{port}.log'}")
             time.sleep(0.15)
-        # Do not kill the process: it may be healthy but temporarily slow to initialize.
         raise RuntimeError(f"Startup is taking longer than expected. Try the local address or inspect {runtime(root) / f'server-{port}.log'}")
 
 
@@ -237,15 +227,13 @@ def stop_background(root=ROOT, port=8765, timeout=40):
         if not state or state.get("state") != "ready":
             print("No background session managed by this installation is running.")
             return True
-        health = ping(port)
-        if not health:
+        if not (health := ping(port)):
             print("The background server is not responding; inspect its log before trying again.")
             return False
         expected_data = str((Path(root).resolve() / "collections").resolve())
         if os.path.normcase(str(health.get("data_dir", ""))) != os.path.normcase(expected_data):
             raise RuntimeError("This port belongs to another library folder. No stop request was sent.")
-        marker = runtime(root) / f"stop-{port}-{state['session']}"
-        marker.touch()
+        (runtime(root) / f"stop-{port}-{state['session']}").touch()
         print("Stop requested. Any running collection will save its progress before the server exits.")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -262,11 +250,10 @@ def background_ready(root, port, session):
     if not re.fullmatch(r"[a-f0-9]{32}", session):
         raise ValueError("Invalid background session token")
     write_state(root, port, {"pid": os.getpid(), "port": port, "root": str(Path(root).resolve()),
-                            "session": session, "state": "ready", "started_at": time.time()})
+                             "session": session, "state": "ready", "started_at": time.time()})
 
 
 def monitor_stop(root, port, session, server, stop_event, job, lock, progress, stopping):
-    """Control thread: wait for collection/export to finish before stopping the HTTP loop."""
     marker = runtime(root) / f"stop-{port}-{session}"
     while not marker.exists():
         time.sleep(0.25)
@@ -307,12 +294,9 @@ def main(argv=None):
         if args.port is None:
             port = start_automatic(ROOT)
         else:
-            port = args.port
-            health = start_background(ROOT, port)
-            if isinstance(health, dict):
-                actual = health.get("data_dir")
-                if actual and os.path.normcase(str(actual)) == os.path.normcase(str(ROOT.resolve() / "collections")):
-                    remember_port(ROOT, port)
+            port, health = args.port, start_background(ROOT, args.port)
+            if isinstance(health, dict) and (actual := health.get("data_dir")) and os.path.normcase(str(actual)) == os.path.normcase(str(ROOT.resolve() / "collections")):
+                remember_port(ROOT, port)
         if not args.no_open:
             try:
                 opened = webbrowser.open(f"http://127.0.0.1:{port}")

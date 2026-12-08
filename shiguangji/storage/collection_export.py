@@ -1,32 +1,70 @@
 """Offline generation and ZIP publication; independent of collectors."""
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
 import io
 import json
+import os
 import zipfile
 from pathlib import Path
-from shiguangji.core.atomic_io import atomic_write_bytes, atomic_write_text, publish_if_changed, replace_file
+from shiguangji.core.atomic_io import atomic_write_bytes, publish_if_changed, read_json, replace_file, write_json
 from shiguangji.storage.collection_lock import collection_lock
-from shiguangji.core.archive_support import ROOT, now, write_json
+from shiguangji.core.archive_support import ROOT, now
 from shiguangji.core.task_summary import summary
 from shiguangji.platforms.account_identity import snapshot as identity_snapshot
 from shiguangji.media.media_inventory import inventory
 from shiguangji.storage.storage_guard import require_space
 
+_README_TEXT = (
+    "解压全部文件后，双击 index.html 浏览。媒体按发帖年月存放，所有时间使用 UTC。\n"
+    "manifest.json / posts.jsonl 保留完整数据及正文版本；posts.csv 可导入表格。\n"
+    "missing-media.json 为未恢复媒体；errors.json 为本轮错误；captures.json 为快照读取状态。\n"
+    "raw 中是原始页面文本，不执行其中脚本。数据库保留在本地用于继续任务。\n"
+    "仅整理已发现的帖子与可访问媒体，不代表该用户发帖全量；视频分片（HLS）需完整合并并通过解码校验才计为已保存；无法恢复时保留入口。\n"
+    "媒体卡片及清单保留实际来源、存档时间与逐来源检查结果；从原始CDN补回的当前文件不等同于历史快照。\n"
+).encode('utf-8')
+_README_SHA = hashlib.sha256(_README_TEXT).hexdigest()
+
+
+_STATIC_CACHE = {}
+
+
+def _static_asset(src_rel):
+    path = ROOT / src_rel
+    st = path.stat()
+    key = (st.st_size, st.st_mtime_ns)
+    cached = _STATIC_CACHE.get(src_rel)
+    if cached and cached[0] == key:
+        return cached[1], cached[2]
+    data = path.read_bytes()
+    sha = hashlib.sha256(data).hexdigest()
+    _STATIC_CACHE[src_rel] = (key, data, sha)
+    return data, sha
+
+
 def publish_manifest(folder, manifest, offline=True):
     """Publish metadata/assets without replacing content from a missing database."""
+    folder = Path(folder)
     manifest['media_inventory'] = inventory(manifest.get('posts', []))
     raw = json.dumps(manifest, ensure_ascii=False, indent=2).encode('utf-8')
+    raw_sha = hashlib.sha256(raw).hexdigest()
     atomic_write_bytes(folder / 'manifest.json', raw)
     from shiguangji.storage.collection_reader import publish_summary
-    publish_summary(folder, manifest, raw)
+    publish_summary(folder, manifest, raw, revision=raw_sha)
+    hashes = {'manifest.json': raw_sha}
     if not offline:
-        return
-    require_space(folder, len(raw)*3)
-    atomic_write_text(folder / 'data.js', 'window.ARCHIVE_DATA=' + json.dumps(manifest, ensure_ascii=False).replace('<', '\\u003c').replace('\u2028', '\\u2028').replace('\u2029', '\\u2029') + ';')
-    for name in ('gallery.js', 'style.css'):
-        publish_if_changed(folder / name, (ROOT / 'static' / name).read_bytes())
-    publish_if_changed(folder / 'index.html', (ROOT / 'static/offline.html').read_bytes())
+        return hashes
+    require_space(folder, len(raw) * 3)
+    data_js = ('window.ARCHIVE_DATA=' + json.dumps(manifest, ensure_ascii=False).replace('<', '\\u003c').replace('\u2028', '\\u2028').replace('\u2029', '\\u2029') + ';').encode('utf-8')
+    atomic_write_bytes(folder / 'data.js', data_js, sync=False)
+    hashes['data.js'] = hashlib.sha256(data_js).hexdigest()
+    for target_name, src_rel in (('gallery.js', 'static/gallery.js'), ('style.css', 'static/style.css'), ('index.html', 'static/offline.html')):
+        asset, sha = _static_asset(src_rel)
+        dest = folder / target_name
+        if not (dest.is_file() and dest.stat().st_size == len(asset) and hashlib.sha256(dest.read_bytes()).hexdigest() == sha):
+            publish_if_changed(dest, asset, sync=False)
+        hashes[target_name] = sha
+    return hashes
 
 
 def export_collection(store, status, errors, full=True, run_info=None):
@@ -62,44 +100,114 @@ def export_collection(store, status, errors, full=True, run_info=None):
                    if k in last.get('scope', {})})
     manifest['run_id'] = last.get('run_id', '')
     manifest['task_summary'] = summary(manifest, running=status == 'running')
-    publish_manifest(store.folder, manifest, offline=full)
+    hashes = publish_manifest(store.folder, manifest, offline=full)
     if not full:
         return manifest
     captures = [dict(r) for r in store.db.execute("SELECT * FROM captures ORDER BY timestamp,original")]
-    export_offline(store.folder, manifest, captures)
+    export_offline(store.folder, manifest, captures, known_hashes=hashes)
     return manifest
 
 
-def export_offline(folder, manifest, captures=None):
+def _write_post_file(item):
+    dest, data, existed = item
+    if existed:
+        publish_if_changed(dest, data, sync=False)
+    else:
+        dest.write_bytes(data)
+
+
+def _scan_post_sizes(folder):
+    """Collect existing posts/<month>/<id>.txt sizes in a handful of scandir calls."""
+    sizes = {}
+    posts_root = folder / 'posts'
+    if not posts_root.is_dir():
+        return sizes
+    stack = [(posts_root, 'posts')]
+    while stack:
+        current, prefix = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    rel = f'{prefix}/{entry.name}'
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((Path(entry.path), rel))
+                    elif entry.is_file(follow_symlinks=False):
+                        sizes[rel] = entry.stat(follow_symlinks=False).st_size
+        except OSError:
+            continue
+    return sizes
+
+
+def export_offline(folder, manifest, captures=None, *, known_hashes=None):
+    folder = Path(folder)
     posts, errors = manifest['posts'], manifest.get('errors', [])
-    post_files = []
-    atomic_write_text(folder / "posts.jsonl", ''.join(json.dumps(p, ensure_ascii=False) + '\n' for p in posts))
+    prev_files = read_json(folder / 'generation.json').get('files', {})
+    if not isinstance(prev_files, dict):
+        prev_files = {}
+    existing_post_sizes = _scan_post_sizes(folder)
+    gen_files = dict(known_hashes or {})
+
+    def _emit(name, data):
+        digest_hex = hashlib.sha256(data).hexdigest()
+        dest = folder / name
+        if not (prev_files.get(name) == digest_hex and dest.is_file() and dest.stat().st_size == len(data)):
+            publish_if_changed(dest, data, sync=False)
+        gen_files[name] = digest_hex
+
+    _emit("posts.jsonl", ''.join(json.dumps(p, ensure_ascii=False) + '\n' for p in posts).encode('utf-8'))
+    pending_writes = []
+    needed_dirs = set()
     for p in posts:
         month = p["created_at"][:7].replace("-", "/") if p["created_at"] else "unknown-date"
-        dest = folder / "posts" / month / (p["id"] + ".txt")
-        content = f"@{p['username']}\n发帖时间（UTC）：{p['created_at'] or '未知'}\n时间来源：{p['date_source']}\n{p['url']}\n\n{p['text'] or '[未恢复正文]'}\n\n" + "\n".join(m.get("path") or m["urls"][0] for m in p["media"])
-        publish_if_changed(dest, content.encode('utf-8'))
-        post_files.append(dest.relative_to(folder).as_posix())
+        rel = f"posts/{month}/{p['id']}.txt"
+        content = (
+            f"@{p['username']}\n发帖时间（UTC）：{p['created_at'] or '未知'}\n时间来源：{p['date_source']}\n{p['url']}\n\n"
+            f"{p['text'] or '[未恢复正文]'}\n\n" + "\n".join(m.get("path") or m["urls"][0] for m in p["media"])
+        ).encode('utf-8')
+        sha = hashlib.sha256(content).hexdigest()
+        gen_files[rel] = sha
+        old_size = existing_post_sizes.get(rel)
+        if old_size == len(content) and prev_files.get(rel) == sha:
+            continue
+        dest = folder / rel
+        if old_size is None:
+            needed_dirs.add(dest.parent)
+        pending_writes.append((dest, content, old_size is not None))
+    for directory in needed_dirs:
+        directory.mkdir(parents=True, exist_ok=True)
+    if len(pending_writes) > 32:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(_write_post_file, pending_writes))
+    else:
+        for item in pending_writes:
+            _write_post_file(item)
+
     csv_data = io.StringIO(newline='')
     writer = csv.writer(csv_data)
     writer.writerow(["id", "username", "created_at_utc", "date_source", "text", "url", "media_saved", "media_missing"])
     for p in posts:
         cells = [p["id"], p["username"], p["created_at"], p["date_source"], p["text"], p["url"], sum(m["status"] == "saved" for m in p["media"]), sum(m["status"] != "saved" for m in p["media"])]
         writer.writerow(["'" + c if isinstance(c, str) and c.startswith(("=", "+", "-", "@", "\t", "\r")) else c for c in cells])
-    atomic_write_bytes(folder / "posts.csv", csv_data.getvalue().encode('utf-8-sig'))
+    _emit("posts.csv", csv_data.getvalue().encode('utf-8-sig'))
     missing = [{"post_id": p["id"], **m} for p in posts for m in p["media"] if m["status"] != "saved"]
-    write_json(folder / "missing-media.json", missing)
-    write_json(folder / "errors.json", errors)
+    _emit("missing-media.json", json.dumps(missing, ensure_ascii=False, indent=2).encode('utf-8'))
+    _emit("errors.json", json.dumps(errors, ensure_ascii=False, indent=2).encode('utf-8'))
     if captures is not None:
-        write_json(folder / "captures.json", captures)
-    atomic_write_text(folder / "说明.txt", "解压全部文件后，双击 index.html 浏览。媒体按发帖年月存放，所有时间使用 UTC。\nmanifest.json / posts.jsonl 保留完整数据及正文版本；posts.csv 可导入表格。\nmissing-media.json 为未恢复媒体；errors.json 为本轮错误；captures.json 为快照读取状态。\nraw 中是原始页面文本，不执行其中脚本。数据库保留在本地用于继续任务。\n仅整理已发现的帖子与可访问媒体，不代表该用户发帖全量；视频分片（HLS）需完整合并并通过解码校验才计为已保存；无法恢复时保留入口。\n媒体卡片及清单保留实际来源、存档时间与逐来源检查结果；从原始CDN补回的当前文件不等同于历史快照。\n")
+        _emit("captures.json", json.dumps(captures, ensure_ascii=False, indent=2).encode('utf-8'))
+    elif (folder / "captures.json").is_file() and "captures.json" not in gen_files:
+        gen_files["captures.json"] = hashlib.sha256((folder / "captures.json").read_bytes()).hexdigest()
+    readme_dest = folder / "说明.txt"
+    if not (prev_files.get("说明.txt") == _README_SHA and readme_dest.is_file() and readme_dest.stat().st_size == len(_README_TEXT)):
+        publish_if_changed(readme_dest, _README_TEXT, sync=False)
+    gen_files["说明.txt"] = _README_SHA
 
+    for name in ('manifest.json', 'data.js', 'index.html', 'gallery.js', 'style.css'):
+        if name not in gen_files and (folder / name).is_file():
+            gen_files[name] = hashlib.sha256((folder / name).read_bytes()).hexdigest()
 
-    # Commit marker written last; readers can identify the exact exported set.
-    files = ['manifest.json','data.js','posts.jsonl','posts.csv','missing-media.json','errors.json','captures.json','index.html','gallery.js','style.css','说明.txt', *post_files]
-    generation = {'schema':2,'files':{
-        name:hashlib.sha256((folder/name).read_bytes()).hexdigest() for name in files if (folder/name).is_file()}}
-    write_json(folder / 'generation.json', generation)
+    # Commit marker written last with sync=True; readers can identify the exact exported set.
+    generation = {'schema': 2, 'files': gen_files}
+    write_json(folder / 'generation.json', generation, indent=2)
     return generation
 
 
@@ -112,39 +220,42 @@ def _make_zip_locked(folder):
     import shutil
     folder = Path(folder)
     require_space(folder, sum(p.stat().st_size for p in folder.rglob('*') if p.is_file()))
-    manifest = json.loads((folder/'manifest.json').read_text(encoding='utf-8'))
-    publish_manifest(folder,manifest)
-    generation = export_offline(folder,manifest)
+    manifest_bytes = (folder / 'manifest.json').read_bytes()
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    generation = read_json(folder / 'generation.json')
+    if (generation.get('schema') == 2 and isinstance(generation.get('files'), dict)
+            and generation['files'].get('manifest.json') == manifest_sha
+            and all((folder / name).is_file() for name in ('data.js', 'index.html', 'posts.jsonl', 'posts.csv'))):
+        pass
+    else:
+        manifest = json.loads(manifest_bytes)
+        hashes = publish_manifest(folder, manifest)
+        generation = export_offline(folder, manifest, known_hashes=hashes)
+        manifest_sha = hashes['manifest.json']
     target = folder.parent / (folder.name + "-合集.zip")
     temp = target.with_suffix(".zip.part")
     with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4, allowZip64=True) as z:
         for path in sorted(folder.rglob("*")):
             relative = path.relative_to(folder).as_posix()
-            if relative.startswith('.hls-cache/'):
-                continue
-            # posts/ is generated output. A corrected date can leave an old
-            # path on disk; only this generation belongs in the new ZIP.
-            # Preserve old files in place rather than guessing what to delete.
-            if relative.startswith('posts/') and relative not in generation['files']:
+            if relative.startswith('.hls-cache/') or (relative.startswith('posts/') and relative not in generation['files']):
                 continue
             if path.name not in {'summary.json', '.network-retry.json'} and path.is_file() and path.suffix not in {".part", ".tmp", ".sqlite", ".bak", ".lock"}:
                 if relative.startswith('raw/') and path.name.endswith('.txt.gz'):
                     logical = path.with_suffix('')
                     if logical.exists():
                         continue
-                    # Export normal text for users and older versions of the tool.
                     info = zipfile.ZipInfo(folder.name + '/' + logical.relative_to(folder).as_posix())
                     info.compress_type = zipfile.ZIP_DEFLATED
                     with open_stored(logical) as reader, z.open(info, 'w', force_zip64=True) as writer:
-                        shutil.copyfileobj(reader, writer, 1024*1024)
+                        shutil.copyfileobj(reader, writer, 1024 * 1024)
                     continue
                 compression = zipfile.ZIP_STORED if path.suffix in {".jpg", ".png", ".gif", ".mp4", ".webm", ".webp", ".avif"} else zipfile.ZIP_DEFLATED
-                z.write(path, arcname=folder.name + "/" + path.relative_to(folder).as_posix(), compress_type=compression)
+                z.write(path, arcname=folder.name + "/" + relative, compress_type=compression)
     replace_file(temp, target)
     write_json(target.with_suffix(".zip.json"), {
-        "manifest_sha256": hashlib.sha256((folder / "manifest.json").read_bytes()).hexdigest(),
+        "manifest_sha256": manifest_sha,
         "zip_bytes": target.stat().st_size, "zip_mtime_ns": target.stat().st_mtime_ns,
-    })
+    }, indent=2)
     return target
 
 def zip_is_current(folder, manifest_bytes=None, manifest_sha256=None):

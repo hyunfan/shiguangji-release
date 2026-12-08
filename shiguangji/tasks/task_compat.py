@@ -1,8 +1,6 @@
 """Read-only reconciliation of old status records; new runs use run_id."""
 from datetime import datetime
-
-def mapping(value):
-    return value if isinstance(value,dict) else {}
+from shiguangji.core.archive_support import mapping
 
 def same_run(manifest, job):
     """Legacy reconciliation needs timestamp AND counts, never handle alone."""

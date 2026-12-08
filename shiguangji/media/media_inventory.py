@@ -73,6 +73,21 @@ def file_identity(media):
     return None
 
 
+def reuse_sibling_video(post, item, is_saved_fn):
+    """Reuse an already-saved MP4 of the same explicit video ID within the same post."""
+    if item.get('kind') not in {'video', 'hls'} or is_saved_fn(item):
+        return False
+    ident, conflict = video_identity(item)
+    if not ident or conflict:
+        return False
+    for other in post.get('media', []):
+        if other is not item and other.get('kind') == 'video' and video_identity(other) == (ident, False) and is_saved_fn(other):
+            item.update({k: other[k] for k in ('path', 'bytes', 'sha256', 'source', 'source_url', 'archive_url') if k in other})
+            item.update(kind='video', status='saved', error='', error_kind='', reused_variant=True)
+            return True
+    return False
+
+
 def inventory(posts):
     result = dict(schema=SCHEMA, video_groups=0, video_saved=0, video_missing=0,
                   video_unidentified=0, video_identity_conflicts=0, variant_records=0,

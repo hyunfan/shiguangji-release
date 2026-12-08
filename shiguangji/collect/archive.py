@@ -1,44 +1,41 @@
 """Wayback indexing, checkpoints, media downloads, and offline export."""
 from __future__ import annotations
-import hashlib
 import json
+import os
 import re
 import threading
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
-from shiguangji.storage.collection_lock import collection_lock
-from shiguangji.storage import compressed_files as raw_files
-from shiguangji.core.atomic_io import temporary_lock
-from shiguangji.platforms.extractor import belongs, blank_post, extract, media_item, merge_post, post_id
-from shiguangji.platforms.account_identity import Catalog, search_handles, revision
 from shiguangji.collect.run_budget import RunBudget, RunLimit
-
-from shiguangji.core.archive_support import (DATA, HOSTS,
-    PARSER_CACHE_VERSION, now, replay,
-    neighboring_handle, media_context, missing_cache_valid)
-# Compatibility re-exports: callers and tests import these from this module.
+from shiguangji.core.archive_support import (DATA, HOSTS, PARSER_CACHE_VERSION, age_seconds, media_context,
+    missing_cache_valid, neighboring_handle, now, raw_snapshot_name, replay)
 from shiguangji.core.archive_support import INDEX_POLICY_VERSION, write_json  # noqa: F401
-from shiguangji.core.core_errors import Cancelled, ArchiveError, failure_kind
+from shiguangji.core.atomic_io import temporary_lock
+from shiguangji.core.core_errors import ArchiveError, Cancelled, failure_kind
+from shiguangji.media.media_files import media_destination, saved_file_valid
+from shiguangji.media.media_files import media_extension  # noqa: F401
+from shiguangji.media.media_inventory import reuse_sibling_video, video_identity
+from shiguangji.platforms.account_identity import Catalog, revision, search_handles
+from shiguangji.platforms.extractor import belongs, blank_post, extract, image_stem, media_item, merge_post, post_id
 from shiguangji.sources.archive_http import Client, corrupt_page, media_search_prefix, video_search_prefix
 from shiguangji.sources.archive_http import archive_only, decode_page, parse_cdx, validate_replay_target  # noqa: F401
-from shiguangji.media.media_files import saved_file_valid
-from shiguangji.media.media_files import media_extension  # noqa: F401
-from shiguangji.media.media_inventory import video_identity
-from shiguangji.storage.cloud_offload import cloud_offloaded_valid
-from shiguangji.storage.collection_store import Store
 from shiguangji.sources.retry_policy import RetryPolicy
-from shiguangji.storage.storage_guard import StorageLow, require_space, rotate_log
+from shiguangji.storage import compressed_files as raw_files
+from shiguangji.storage.cloud_offload import cloud_offloaded_valid
 from shiguangji.storage.collection_export import export_collection
 from shiguangji.storage.collection_export import make_zip, zip_is_current  # noqa: F401
+from shiguangji.storage.collection_lock import collection_lock
+from shiguangji.storage.collection_store import Store
+from shiguangji.storage.storage_guard import StorageLow, require_space, rotate_log
+
 
 class _MediaAttempt:
     """Download attempts for one media item; each replay URL is requested at most once."""
     def __init__(self, collector, post, item, saved, max_bytes):
         self.collector, self.post, self.item, self.saved, self.max_bytes = collector, post, item, saved, max_bytes
-        self.tried = set()
-        self.failures = []
+        self.tried, self.failures = set(), []
+
     def __call__(self, url):
         if url in self.tried:
             return False
@@ -46,18 +43,17 @@ class _MediaAttempt:
         p, m, collector = self.post, self.item, self.collector
         m["attempts"] = m.get("attempts", 0) + 1
         try:
-            month = p["created_at"][:7].replace("-", "/") if p["created_at"] else "unknown-date"
-            key = hashlib.sha256(m["key"].encode()).hexdigest()[:12]
-            result = collector.client.download(url, collector.folder / "media" / month / f"{p['id']}_{key}.bin", self.max_bytes)
+            result = collector.client.download(url, media_destination(collector.folder, p, m), self.max_bytes)
             m.update(status="saved", path=result["file"].relative_to(collector.folder).as_posix(),
-                     bytes=result["bytes"], sha256=result["sha256"], archive_url=result["archive_url"], error="")
-            m.update(error_kind="", checked_at=now())
+                     bytes=result["bytes"], sha256=result["sha256"], archive_url=result["archive_url"],
+                     error="", error_kind="", checked_at=now())
             self.saved[m["key"]] = dict(m)
             collector.mark_saved(m)
             return True
         except ArchiveError as e:
             self.failures.append((failure_kind(e), str(e)))
             return False
+
 
 class Collector:
     def __init__(self, handle, options=None, progress=lambda **k: None, stop=None, base=DATA, client=None):
@@ -69,7 +65,7 @@ class Collector:
             self.store = Store(Path(base) / handle, handle)
         self.folder = self.store.folder
         try:
-            self.retry_policy = RetryPolicy(self.folder/'.network-retry.json',
+            self.retry_policy = RetryPolicy(self.folder / '.network-retry.json',
                 force_run=(self.options.get('_run_id') or now()) if self.options.get('force_recheck') else '')
             self.client.retry_policy = self.retry_policy
             self.identities = Catalog(base)
@@ -77,47 +73,43 @@ class Collector:
             self.identity = self.identities.snapshot(handle)
             self.index_expected = len(HOSTS) * len(search_handles(self.identity))
             self.errors, self.index_ok, self.processed = [], 0, 0
-            self.last_checkpoint = 0
-            self.checkpoint_deferred = False
-            self.started = time.monotonic()
+            self.last_checkpoint, self.checkpoint_deferred, self.started = 0, False, time.monotonic()
             self.run_info = {"cached_missing": 0, "force_recheck": bool(self.options.get("force_recheck")),
                              'run_id': self.options.get('_run_id', ''),
                              'options': {k: self.options[k] for k in ('mode', 'multi_source', 'common_crawl',
                                         'public_mirrors', 'max_pages') if k in self.options}}
-            self.local_alias_pending = False
-            self.alias_search_pending = False
-            self.resource_captures = set()
-            self.neighbor_handles = set()
-            self.original_paths = {m.get('path') for p in self.store.posts() for m in p['media'] if self.media_saved(m)}
+            self.local_alias_pending = self.alias_search_pending = False
+            self.resource_captures, self.neighbor_handles = set(), set()
+            posts = self.store.posts()
+            self.original_paths = {m.get('path') for p in posts for m in p['media'] if self.media_saved(m)}
             if self.options.get('mode') not in {'repair', 'rescue'}:
-                posts = self.store.posts()
-                captures = self.store.db.execute('SELECT COUNT(*) FROM captures').fetchone()[0]
-                self.run_info['discovery'] = {'posts_before': len(posts), 'text_before': sum(bool(p['text']) for p in posts),
-                                              'captures_before': captures, 'resource_captures': 0,
-                                              'queried_hosts': 0, 'failed_hosts': 0}
+                self.run_info['discovery'] = {
+                    'posts_before': len(posts), 'text_before': sum(bool(p['text']) for p in posts),
+                    'captures_before': self.store.db.execute('SELECT COUNT(*) FROM captures').fetchone()[0],
+                    'resource_captures': 0, 'queried_hosts': 0, 'failed_hosts': 0}
         except BaseException:
             self.store.close()
             raise
+
     def identity_check(self):
         self.client.check()
         self.budget.before_work()
+
     def identity_pending(self):
         identity = self.identities.snapshot(self.handle)
         aliases = [a['username'] for a in identity['aliases'] if a['state'] in {'verified', 'reused'}]
         return bool(aliases and (revision(identity) != self.setting('parsed_identity') or any(
             not self.store.db.execute("SELECT 1 FROM queries WHERE url=? AND error=''", (f"twitter.com/{h}",)).fetchone()
             for h in aliases)))
+
     def parse_capture(self, raw, url, timestamp, raw_name, stat=None):
         self.identities.record(self.handle, raw_name, raw, timestamp, url, stat)
         self.identity = self.identities.snapshot(self.handle)
-        result = []
-        anchor = self.identity['user_id']
+        result, anchor = [], self.identity['user_id']
         for handle in search_handles(self.identity):
             for post in extract(raw, url, timestamp, handle):
                 ids = set(post.get('author_ids', []))
                 if handle != self.handle:
-                    # A renamed URL alone proves no ownership. Each imported
-                    # post must itself name the verified numeric author ID.
                     alias = next(a for a in self.identity['aliases'] if a['username'] == handle)
                     if alias['state'] not in {'verified', 'reused'} or not anchor or ids != {anchor}:
                         continue
@@ -125,12 +117,15 @@ class Collector:
                     continue
                 result.append(post)
         return result
+
     def progress(self, **updates):
         updates['batch'] = self.budget.snapshot()
         self.progress_callback(**updates)
+
     def mark_saved(self, item, local=False):
         if item.get('path') and item['path'] not in self.original_paths:
             self.budget.saved(item['path'], local=local)
+
     def setting(self, key, value=None):
         if value is not None:
             with self.store.db:
@@ -138,18 +133,18 @@ class Collector:
             return value
         row = self.store.db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
         return row[0] if row else ''
+
     def ordered_posts(self, phase):
-        posts = self.store.posts()
-        previous = self.setting('batch_cursor_' + phase)
+        posts, previous = self.store.posts(), self.setting('batch_cursor_' + phase)
         for index, post in enumerate(posts):
             if post['id'] == previous:
-                # Rotate after the last started post. Interrupted work remains
-                # pending and is revisited after the other posts get a chance.
-                return posts[index+1:] + posts[:index+1]
+                return posts[index + 1:] + posts[:index + 1]
         return posts
+
     def visit_post(self, phase, post):
         self.budget.before_work()
         self.setting('batch_cursor_' + phase, post['id'])
+
     def log(self, message):
         try:
             rotate_log(self.folder / 'run-log.jsonl')
@@ -160,10 +155,13 @@ class Collector:
                 raise
             self.run_info['log_entries_ui_only'] = self.run_info.get('log_entries_ui_only', 0) + 1
         self.progress(message=message)
+
     def issue(self, stage, source, error):
-        entry={"stage": stage, "source": source, "error": str(error)}
-        if entry not in self.errors:self.errors.append(entry)
+        entry = {"stage": stage, "source": source, "error": str(error)}
+        if entry not in self.errors:
+            self.errors.append(entry)
         self.log(f"{stage}：{error}")
+
     def checkpoint(self, status):
         if status == "running" and time.monotonic() - self.last_checkpoint < 4:
             return
@@ -171,19 +169,20 @@ class Collector:
         self.run_info['retry_policy'] = self.retry_policy.snapshot()
         self.progress(retry_policy=self.run_info['retry_policy'])
         self.clear_resolved_errors()
-        self.run_info.update(network_requests=getattr(self.client, "requests", None), elapsed_seconds=round(time.monotonic() - self.started, 2))
-        self.run_info['batch'] = self.budget.snapshot()
-        self.run_info['scope'] = {'identity_pending': int(self.identity_pending()),
-                                 'alias_search_pending': int(self.alias_search_pending),
-                                 'local_alias_pending': int(self.local_alias_pending)}
+        self.run_info.update(network_requests=getattr(self.client, "requests", None),
+                             elapsed_seconds=round(time.monotonic() - self.started, 2),
+                             batch=self.budget.snapshot(),
+                             scope={'identity_pending': int(self.identity_pending()),
+                                    'alias_search_pending': int(self.alias_search_pending),
+                                    'local_alias_pending': int(self.local_alias_pending)})
         if 'discovery' in self.run_info:
             info, posts = self.run_info['discovery'], self.store.posts()
             info.update(posts_after=len(posts), text_after=sum(bool(p['text']) for p in posts),
                         captures_after=self.store.db.execute('SELECT COUNT(*) FROM captures').fetchone()[0],
                         resource_captures=len(self.resource_captures),
                         nearby_handles=sorted(self.neighbor_handles)[:3] if not posts else [])
-            info.update(new_posts=max(0, info['posts_after']-info['posts_before']),
-                        new_text=max(0, info['text_after']-info['text_before']))
+            info.update(new_posts=max(0, info['posts_after'] - info['posts_before']),
+                        new_text=max(0, info['text_after'] - info['text_before']))
         try:
             manifest = export_collection(self.store, status, self.errors,
                                          full=status != "running" and self.budget.code != 'storage_low' and not self.options.get('_defer_offline_export'),
@@ -199,12 +198,17 @@ class Collector:
         if self.checkpoint_deferred:
             self.checkpoint_deferred = False
             self.log('进度展示文件已恢复保存。')
-        self.progress(counts={**manifest['counts'], 'hls_segments':int(self.setting('hls_segments') or 0),
-                              'identity_pending':int(self.identity_pending()),'alias_search_pending':int(self.alias_search_pending),
-                              'alias_search_checked':int(self.identities.search_report(self.handle).get('checked',0)),
-                              'local_alias_pending':int(self.local_alias_pending),'local_alias_checked':int(self.setting('local_alias_checked') or 0)})
+        self.progress(counts={**manifest['counts'], 'hls_segments': int(self.setting('hls_segments') or 0),
+                              'identity_pending': int(self.identity_pending()),
+                              'alias_search_pending': int(self.alias_search_pending),
+                              'alias_search_checked': int(self.identities.search_report(self.handle).get('checked', 0)),
+                              'local_alias_pending': int(self.local_alias_pending),
+                              'local_alias_checked': int(self.setting('local_alias_checked') or 0)})
+
     def clear_resolved_errors(self):
-        self.errors = [e for e in self.errors if e["stage"] != "快照读取失败" or self.store.db.execute("SELECT 1 FROM captures WHERE original=? AND status!='done' LIMIT 1", (e["source"],)).fetchone()]
+        self.errors = [e for e in self.errors if e["stage"] != "快照读取失败"
+                       or self.store.db.execute("SELECT 1 FROM captures WHERE original=? AND status!='done' LIMIT 1", (e["source"],)).fetchone()]
+
     def repair_cache(self):
         """Reparse once after parser upgrades, then reuse unchanged local cache checks."""
         damaged = reparsed = reused = 0
@@ -212,17 +216,36 @@ class Collector:
         parsed_revision = revision(self.identity)
         identity_changed = parsed_revision != self.setting("parsed_identity")
         rows = self.store.db.execute("SELECT * FROM captures WHERE status='done'").fetchall()
+        raw_checks = {r[0]: (r[1], r[2], r[3]) for r in self.store.db.execute("SELECT name,size,mtime_ns,parser_version FROM raw_checks")}
+        raw_dir, phys_mtime = self.folder / "raw", {}
+        if raw_dir.is_dir():
+            try:
+                with os.scandir(raw_dir) as entries:
+                    for e in entries:
+                        if not e.is_file(follow_symlinks=False):
+                            continue
+                        if e.name.endswith(".txt"):
+                            phys_mtime[e.name] = (e.stat(follow_symlinks=False).st_mtime_ns, False)
+                        elif e.name.endswith(".txt.gz") and e.name[:-3] not in phys_mtime:
+                            phys_mtime[e.name[:-3]] = (e.stat(follow_symlinks=False).st_mtime_ns, True)
+            except OSError:
+                pass
         for number, row in enumerate(rows, 1):
             self.client.check()
-            self.progress(completed=number, total=len(rows))
-            key = hashlib.sha256((row["timestamp"] + row["original"]).encode()).hexdigest()[:24]
-            raw_path = self.folder / "raw" / (key + ".txt")
-            if not raw_files.exists(raw_path):
+            if number == len(rows) or number % 50 == 1:
+                self.progress(completed=number, total=len(rows))
+            raw_name = raw_snapshot_name(row["timestamp"], row["original"])
+            if raw_name not in phys_mtime:
                 continue
+            raw_path = raw_dir / raw_name
             try:
+                mt, is_gz = phys_mtime[raw_name]
+                checked = raw_checks.get(raw_name)
+                if not identity_changed and checked and checked[1] == mt and checked[2] == PARSER_CACHE_VERSION and (is_gz or raw_path.stat().st_size == checked[0]):
+                    reused += 1
+                    continue
                 stat = raw_files.logical_stat(raw_path)
-                checked = self.store.db.execute("SELECT * FROM raw_checks WHERE name=?", (raw_path.name,)).fetchone()
-                if not identity_changed and checked and (checked['size'], checked['mtime_ns'], checked['parser_version']) == (stat.st_size, stat.st_mtime_ns, PARSER_CACHE_VERSION):
+                if not identity_changed and checked == (stat.st_size, stat.st_mtime_ns, PARSER_CACHE_VERSION):
                     reused += 1
                     continue
                 raw = raw_files.read_text(raw_path)
@@ -236,8 +259,8 @@ class Collector:
                 damaged += 1
             else:
                 try:
-                    self.store.put_posts(self.parse_capture(raw, row["original"], row["timestamp"], raw_path.name, stat))
-                    self.store.db.execute("INSERT OR REPLACE INTO raw_checks VALUES(?,?,?,?)", (raw_path.name, stat.st_size, stat.st_mtime_ns, PARSER_CACHE_VERSION))
+                    self.store.put_posts(self.parse_capture(raw, row["original"], row["timestamp"], raw_name, stat))
+                    self.store.db.execute("INSERT OR REPLACE INTO raw_checks VALUES(?,?,?,?)", (raw_name, stat.st_size, stat.st_mtime_ns, PARSER_CACHE_VERSION))
                     reparsed += 1
                 except (ValueError, RecursionError) as error:
                     self.issue("缓存解析失败", row['original'], error)
@@ -246,39 +269,37 @@ class Collector:
                 self.log(f"重新检查本地快照 {number}/{len(rows)}，已用新版解析器处理 {reparsed} 份。")
                 self.checkpoint('running')
         self.store.db.commit()
-        # Normalize the full-size and query-style URLs, including video thumbnails.
         for p in self.store.posts():
             updated = False
             for m in p["media"]:
-                # Migrate previous checks before indexing can add any new sources.
                 if m.get("checked_at") and "checked_context" not in m:
-                    m["checked_context"] = media_context(p, m)
-                    updated = True
+                    m["checked_context"], updated = media_context(p, m), True
                 if m.get("reference_only"):
                     continue
                 variants = list(m["urls"])
                 for url in list(m["urls"]):
-                    normalized = media_item(url)
-                    if normalized:
+                    if normalized := media_item(url):
                         variants.extend(normalized["urls"])
                         if m["key"] != normalized["key"]:
-                            m["key"] = normalized["key"]
-                            updated = True
-                variants = list(dict.fromkeys(variants))
-                if m["urls"] != variants:
-                    m["urls"] = variants
-                    updated = True
+                            m["key"], updated = normalized["key"], True
+                if m["urls"] != (deduped := list(dict.fromkeys(variants))):
+                    m["urls"], updated = deduped, True
             if updated:
                 self.store.save_post(p)
         self.setting("parsed_identity", parsed_revision)
         self.run_info.update(cache_reparsed=reparsed, cache_reused=reused)
         self.log(f"缓存检查完成：重解析 {reparsed} 份，复用 {reused} 份；{damaged} 份损坏快照需要重新读取。")
+
+    def _record_cdx_records(self, records, handle, handles, index_url=None, next_key=""):
+        self.neighbor_handles.update(c for r in records if (c := neighboring_handle(r.get('original'), handle)))
+        self.resource_captures.update((r['timestamp'], r['original']) for r in records if r.get('statuscode') == '-' and belongs(r['original'], handle))
+        self.store.add_captures(records, index_url=index_url, next_key=next_key, handles=handles)
+        self.progress(captures=self.store.db.execute("SELECT COUNT(*) FROM captures").fetchone()[0])
+
     def index(self):
-        # Resume one incomplete scan cycle, including its already completed host queries.
-        checkpoints = self.store.db.execute('SELECT updated FROM index_progress').fetchall()
-        for row in checkpoints:
+        for row in self.store.db.execute('SELECT updated FROM index_progress').fetchall():
             try:
-                age = (datetime.now(timezone.utc) - datetime.fromisoformat(row[0].replace('Z', '+00:00'))).total_seconds()
+                age = age_seconds(row[0])
             except (TypeError, ValueError):
                 age = 8 * 86400
             if not 0 <= age < 7 * 86400:
@@ -289,80 +310,68 @@ class Collector:
         self.identity = self.identities.snapshot(self.handle)
         handles = search_handles(self.identity)
         self.index_expected = len(HOSTS) * len(handles)
-        for host, handle in [(host, handle) for handle in handles for host in HOSTS]:
-            self.client.check()
-            url = f"{host}/{handle}"
-            checkpoint = self.store.db.execute("SELECT resume_key,completed FROM index_progress WHERE url=?", (url,)).fetchone()
-            if checkpoint and checkpoint['completed']:
-                self.index_ok += 1
-                self.log(f"复用本轮已完成的 {host} 索引。")
-                continue
-            self.log(f"检索 @{handle} 在 {host} 的历史页面…")
-            discovery = self.run_info.get('discovery')
-            if discovery is not None:
-                discovery['queried_hosts'] += 1
-            try:
-                if hasattr(self.client, "cdx_pages"):
-                    resume = checkpoint['resume_key'] if checkpoint else ""
-                    if resume:
-                        self.log("从上次已保存的索引页继续。")
-                    for attempt in range(2):
-                        try:
-                            for records, next_key in self.client.cdx_pages(url, "prefix", resume=resume):
-                                self.neighbor_handles.update(candidate for r in records
-                                                             if (candidate := neighboring_handle(r.get('original'), handle)))
-                                self.resource_captures.update((r['timestamp'], r['original']) for r in records
-                                                             if r.get('statuscode') == '-' and belongs(r['original'], handle))
-                                self.store.add_captures(records, index_url=url, next_key=next_key, handles=handles)
-                                self.progress(captures=self.store.db.execute("SELECT COUNT(*) FROM captures").fetchone()[0])
-                                self.checkpoint('running')
-                            break
-                        except ArchiveError as error:
-                            if attempt == 0 and resume and '400' in str(error):
-                                resume = ''
-                                self.store.db.execute('DELETE FROM index_progress WHERE url=?', (url,))
-                                self.store.db.commit()
-                                self.log('服务不再接受旧续页标记，正在安全地重查该域名索引。')
-                            else:
-                                raise
-                else:
-                    for records in self.client.cdx(url, "prefix"):
-                        self.neighbor_handles.update(candidate for r in records
-                                                     if (candidate := neighboring_handle(r.get('original'), handle)))
-                        self.resource_captures.update((r['timestamp'], r['original']) for r in records
-                                                     if r.get('statuscode') == '-' and belongs(r['original'], handle))
-                        self.store.add_captures(records, handles=handles)
-                        self.progress(captures=self.store.db.execute("SELECT COUNT(*) FROM captures").fetchone()[0])
-                self.index_ok += 1
-                self.store.db.execute("INSERT OR REPLACE INTO queries VALUES(?,?,?)", (url, now(), ""))
-            except ArchiveError as e:
-                if discovery is not None:
-                    discovery['failed_hosts'] += 1
-                self.issue("索引失败", url, e)
-                self.store.db.execute("INSERT OR REPLACE INTO queries VALUES(?,?,?)", (url, now(), str(e)))
-            self.store.db.commit()
+        for handle in handles:
+            for host in HOSTS:
+                self.client.check()
+                url = f"{host}/{handle}"
+                checkpoint = self.store.db.execute("SELECT resume_key,completed FROM index_progress WHERE url=?", (url,)).fetchone()
+                if checkpoint and checkpoint['completed']:
+                    self.index_ok += 1
+                    self.log(f"复用本轮已完成的 {host} 索引。")
+                    continue
+                self.log(f"检索 @{handle} 在 {host} 的历史页面…")
+                if (discovery := self.run_info.get('discovery')) is not None:
+                    discovery['queried_hosts'] += 1
+                try:
+                    if hasattr(self.client, "cdx_pages"):
+                        resume = checkpoint['resume_key'] if checkpoint else ""
+                        if resume:
+                            self.log("从上次已保存的索引页继续。")
+                        for attempt in range(2):
+                            try:
+                                for records, next_key in self.client.cdx_pages(url, "prefix", resume=resume):
+                                    self._record_cdx_records(records, handle, handles, index_url=url, next_key=next_key)
+                                    self.checkpoint('running')
+                                break
+                            except ArchiveError as error:
+                                if attempt == 0 and resume and '400' in str(error):
+                                    resume = ''
+                                    self.store.db.execute('DELETE FROM index_progress WHERE url=?', (url,))
+                                    self.store.db.commit()
+                                    self.log('服务不再接受旧续页标记，正在安全地重查该域名索引。')
+                                else:
+                                    raise
+                    else:
+                        for records in self.client.cdx(url, "prefix"):
+                            self._record_cdx_records(records, handle, handles)
+                    self.index_ok += 1
+                    self.store.db.execute("INSERT OR REPLACE INTO queries VALUES(?,?,?)", (url, now(), ""))
+                except ArchiveError as e:
+                    if discovery is not None:
+                        discovery['failed_hosts'] += 1
+                    self.issue("索引失败", url, e)
+                    self.store.db.execute("INSERT OR REPLACE INTO queries VALUES(?,?,?)", (url, now(), str(e)))
+                self.store.db.commit()
         if self.index_ok == self.index_expected:
             self.store.db.execute('DELETE FROM index_progress')
             self.store.db.commit()
+
     def pages(self):
         rows = self.store.db.execute("SELECT * FROM captures WHERE status!='done' ORDER BY (status='failed'),timestamp,original").fetchall()
         total = self.store.db.execute('SELECT COUNT(*) FROM captures').fetchone()[0]
         parsed = total - len(rows)
-        ready = [r for r in rows if self.retry_policy.allowed(replay(r['timestamp'],r['original']))]
-        if len(ready)<len(rows):
-            self.log(f'暂缓 {len(rows)-len(ready)} 份失败快照，冷却结束后可重试；继续处理其他内容。')
+        ready = [r for r in rows if self.retry_policy.allowed(replay(r['timestamp'], r['original']))]
+        if len(ready) < len(rows):
+            self.log(f'暂缓 {len(rows) - len(ready)} 份失败快照，冷却结束后可重试；继续处理其他内容。')
         rows = ready
         self.progress(completed=parsed, total=total, page_progress={'parsed': parsed, 'total': total, 'batch_checked': 0})
-        limit = int(self.options.get("max_pages", 0))
-        if limit and len(rows) > limit:
+        if (limit := int(self.options.get("max_pages", 0))) and len(rows) > limit:
             rows = rows[:limit]
             self.issue("扫描范围", "", f"本轮最多读取 {limit} 份快照；其余可继续整理。")
         for number, r in enumerate(rows, 1):
             self.client.check()
-            key = (r["original"], r["digest"])
-            # A prior successful parse of identical URL+digest makes rereading redundant.
-            duplicate = not r["error"] and r["digest"] != "-" and self.store.db.execute("SELECT 1 FROM captures WHERE original=? AND digest=? AND status='done'", key).fetchone()
-            if duplicate:
+            if not r["error"] and r["digest"] != "-" and self.store.db.execute(
+                    "SELECT 1 FROM captures WHERE original=? AND digest=? AND status='done'", (r["original"], r["digest"])).fetchone():
                 self.store.db.execute("UPDATE captures SET status='done',error='' WHERE timestamp=? AND original=?", (r["timestamp"], r["original"]))
                 self.store.db.commit()
                 self.clear_resolved_errors()
@@ -375,8 +384,7 @@ class Collector:
                 raw = self.client.text(replay(r["timestamp"], r["original"]))
                 if corrupt_page(raw):
                     raise ArchiveError("快照未正确解码，等待重新读取。")
-                raw_name = hashlib.sha256((r["timestamp"] + r["original"]).encode()).hexdigest()[:24] + ".txt"
-                raw_folder = self.folder / "raw"
+                raw_name, raw_folder = raw_snapshot_name(r["timestamp"], r["original"]), self.folder / "raw"
                 raw_folder.mkdir(exist_ok=True)
                 raw_path = raw_folder / raw_name
                 require_space(raw_folder, len(raw.encode('utf-8')))
@@ -395,8 +403,8 @@ class Collector:
             self.processed += 1
             if self.processed % 10 == 0:
                 self.checkpoint("running")
+
     def linked_pages(self):
-        # Timeline captures may contain posts missing from the account-prefix index.
         known = {post_id(r[0]) for r in self.store.db.execute("SELECT original FROM captures")}
         for p in self.store.posts():
             if p["id"] in known or p["content_status"] != "link_only":
@@ -408,21 +416,16 @@ class Collector:
                         self.store.add_captures(records, handles=search_handles(self.identity))
                 except ArchiveError as e:
                     self.issue("帖子链接检索失败", p["url"], e)
+
     def download_media(self):
-        max_bytes = int(self.options.get("max_media_mb", 512)) * 1024 * 1024
-        saved = {}
-        for p in self.store.posts():
-            for m in p["media"]:
-                if self.media_saved(m):
-                    saved[m["key"]] = m
-        posts = self.ordered_posts('media')
+        max_bytes, posts = int(self.options.get("max_media_mb", 512)) * 1024 * 1024, self.ordered_posts('media')
+        saved = {m["key"]: m for p in posts for m in p["media"] if self.media_saved(m)}
         self.run_info["cached_missing"] = sum(self.cached(p, m) for p in posts for m in p["media"] if m["key"] not in saved)
         if self.run_info["cached_missing"]:
             self.log(f"复用 24 小时内的空索引检查：{self.run_info['cached_missing']} 项暂不重复请求；可勾选“重新检查暂无存档项”立即复查。")
-        pending_posts = [p for p in posts if any(not self.media_saved(m) and not self.cached(p, m) for m in p["media"])]
+        pending_posts = [p for p in posts if any(m["key"] not in saved and not self.cached(p, m) for m in p["media"])]
         self.progress(completed=0, total=len(pending_posts))
-        failed_cache = {}
-        cdx_cache = {}
+        failed_cache, cdx_cache = {}, {}
         for number, p in enumerate(pending_posts, 1):
             self.client.check()
             self.visit_post('media', p)
@@ -434,20 +437,15 @@ class Collector:
                 if m["key"] in saved:
                     m.update(saved[m["key"]])
                     continue
-                if self._reuse_saved_sibling_video(p, m):
-                    continue
-                if self.cached(p, m):
-                    continue
-                if m.get("reference_only"):
+                if self._reuse_saved_sibling_video(p, m) or self.cached(p, m) or m.get("reference_only"):
                     continue
                 if m["key"] in failed_cache:
-                    m.update(failed_cache[m["key"]])
-                    m["checked_context"] = media_context(p, m)
+                    m.update(failed_cache[m["key"]], checked_context=media_context(p, m))
                     continue
                 if m["kind"] == "hls":
-                    m.update(status="link_only", error="发现 HLS 播放列表，多源恢复阶段将检查并合并完整分片。", error_kind="hls_pending", checked_at=now())
                     ts = m.get("hint_timestamp") or next((c["timestamp"] for c in p["captures"]), "*")
-                    m["archive_url"] = replay(ts, m["urls"][0], raw=False)
+                    m.update(status="link_only", error="发现 HLS 播放列表，多源恢复阶段将检查并合并完整分片。",
+                             error_kind="hls_pending", checked_at=now(), archive_url=replay(ts, m["urls"][0], raw=False))
                     continue
                 self.download_media_item(p, m, saved, failed_cache, max_bytes, cdx_cache)
                 self.store.save_post(p)
@@ -455,18 +453,10 @@ class Collector:
             self.progress(completed=number, total=len(pending_posts))
             self.checkpoint("running")
         self.progress(completed=len(pending_posts), total=len(pending_posts))
+
     def _reuse_saved_sibling_video(self, p, m):
-        if m.get("kind") not in {"video", "hls"} or self.media_saved(m):
-            return False
-        ident, conflict = video_identity(m)
-        if not ident or conflict:
-            return False
-        for other in p.get("media", []):
-            if other is not m and other.get("kind") == "video" and video_identity(other) == (ident, False) and self.media_saved(other):
-                m.update({k: other[k] for k in ("path", "bytes", "sha256", "archive_url", "source") if k in other})
-                m.update(kind="video", status="saved", error="", error_kind="", reused_variant=True)
-                return True
-        return False
+        return reuse_sibling_video(p, m, self.media_saved)
+
     @staticmethod
     def _same_asset(target, candidate):
         if not candidate or candidate.get("kind") == "hls":
@@ -474,36 +464,30 @@ class Collector:
         if candidate["key"] == target["key"]:
             return True
         if target.get("kind") == candidate.get("kind") == "image" and target["key"].startswith("pbs.twimg.com/"):
-            stem = lambda k: re.sub(r"\.(?:jpg|jpeg|png|gif|webp|avif)$", "", k, flags=re.I)
-            return stem(target["key"]) == stem(candidate["key"])
+            return image_stem(target["key"]) == image_stem(candidate["key"])
         if target.get("kind") == candidate.get("kind") == "video":
             ident, conflict = video_identity(target)
             return bool(ident and not conflict and video_identity(candidate) == (ident, False))
         return False
+
     @staticmethod
     def _variant_rank(record):
         size = re.search(r"/(\d{2,5})x(\d{2,5})/", record.get("original", ""))
-        pixels = int(size[1]) * int(size[2]) if size else 0
-        return (pixels, record.get("timestamp", ""))
+        return (int(size[1]) * int(size[2]) if size else 0, record.get("timestamp", ""))
+
     def download_media_item(self, p, m, saved, failed_cache, max_bytes, cdx_cache=None):
-        """Try exact replays, then other indexed sizes/formats of the same asset; record the outcome on m."""
         timestamps = sorted({c["timestamp"] for c in p["captures"]}, reverse=True)
         if m.get("hint_timestamp"):
             timestamps = list(dict.fromkeys([m["hint_timestamp"]] + timestamps))
-        # Exact original URL first; no request ever goes to live Twitter/CDNs.
-        candidates = [replay(ts, url) for url in m["urls"][:2] for ts in timestamps[:2]]
         attempt = _MediaAttempt(self, p, m, saved, max_bytes)
-        indexed = None
-        success = any(attempt(candidate) for candidate in candidates)
+        indexed, success = None, any(attempt(replay(ts, url)) for url in m["urls"][:2] for ts in timestamps[:2])
         if not success:
-            # A CDN resource may only be captured in a different size, image format or video bitrate.
             success, indexed = self.download_indexed_variant(m, attempt, cdx_cache)
         if not success:
             self.record_media_failure(p, m, timestamps, attempt.failures, indexed, failed_cache)
+
     def download_indexed_variant(self, m, attempt, cdx_cache=None):
-        """Return (saved, indexed); indexed is None when the index itself could not be read."""
-        prefixes = list(dict.fromkeys(filter(None, [media_search_prefix(m), video_search_prefix(m)])))
-        indexed = False
+        prefixes, indexed = list(dict.fromkeys(filter(None, [media_search_prefix(m), video_search_prefix(m)]))), False
         for prefix in prefixes:
             try:
                 if cdx_cache is not None and prefix in cdx_cache:
@@ -516,8 +500,7 @@ class Collector:
                             break
                     if cdx_cache is not None:
                         cdx_cache[prefix] = rows
-                matched = [r for r in rows if self._same_asset(m, media_item(r["original"]))]
-                if matched:
+                if matched := [r for r in rows if self._same_asset(m, media_item(r["original"]))]:
                     indexed = True
                     ordered = sorted(matched, key=self._variant_rank, reverse=True) if m.get("kind") == "video" else list(reversed(matched))
                     for r in ordered[:6]:
@@ -527,66 +510,61 @@ class Collector:
                 attempt.failures.append((failure_kind(e), str(e)))
                 return False, None
         return False, indexed
+
     def record_media_failure(self, p, m, timestamps, failures, indexed, failed_cache):
-        failure, reason = failures[-1] if failures else ('not_found', "没有找到可下载的媒体存档。")
         uncertain = [entry for entry in failures if entry[0] != 'not_found']
-        if uncertain:
-            failure,reason = uncertain[-1]
+        failure, reason = uncertain[-1] if uncertain else failures[-1] if failures else ('not_found', "没有找到可下载的媒体存档。")
         category = "not_indexed" if indexed is False and failure == "not_found" else failure
         if category == "not_indexed":
             reason = "原链接返回 404，当前索引也未找到同一媒体的其他尺寸存档。"
-        m.update(status="failed", path="", error=reason, error_kind=category, checked_at=now(), checked_context=media_context(p, m))
-        m["archive_url"] = replay(timestamps[0], m["urls"][0], raw=False) if timestamps else ""
+        m.update(status="failed", path="", error=reason, error_kind=category, checked_at=now(),
+                 checked_context=media_context(p, m),
+                 archive_url=replay(timestamps[0], m["urls"][0], raw=False) if timestamps else "")
         failed_cache[m["key"]] = {k: m[k] for k in ("status", "path", "error", "error_kind", "checked_at", "archive_url")}
+
     def saved_file_valid(self, m):
         return saved_file_valid(self.folder, m, self.client.check)
+
     def media_saved(self, m):
         return self.saved_file_valid(m) or cloud_offloaded_valid(self.folder, m)
+
     def cached(self, p, m):
         return missing_cache_valid(p, m, self.options.get("force_recheck", False))
+
     def discover_video_files(self, p):
-        """Use the video ID in a saved thumbnail to look up its narrowly scoped MP4 index."""
         prefixes = set()
         for m in p["media"]:
             for url in m.get("urls", []):
-                u = urlsplit(url)
-                match = re.match(r"/(ext_tw_video|amplify_video)_thumb/(\d+)/", u.path)
-                if match:
+                path = urlsplit(url).path
+                if match := re.match(r"/(ext_tw_video|amplify_video)_thumb/(\d+)/", path):
                     prefixes.add(f"video.twimg.com/{match[1]}/{match[2]}/")
-                match = re.match(r"/tweet_video_thumb/([\w-]+)(?:\.|$)", u.path)
-                if match:
+                elif match := re.match(r"/tweet_video_thumb/([\w-]+)(?:\.|$)", path):
                     prefixes.add(f"video.twimg.com/tweet_video/{match[1]}.mp4")
         for prefix in prefixes:
-            if any(m['kind']=='video' and m['key'].startswith(prefix) and self.media_saved(m) for m in p['media']):
+            if (any(m['kind'] == 'video' and m['key'].startswith(prefix) and self.media_saved(m) for m in p['media'])
+                    or any(not m.get("reference_only") and m["kind"] in {"video", "hls"} and m["key"].startswith(prefix) for m in p["media"])
+                    or any(m.get("reference_only") and m["key"] == prefix and self.cached(p, m) for m in p["media"])):
                 continue
-            if any(not m.get("reference_only") and m["kind"] in {"video", "hls"} and m["key"].startswith(prefix) for m in p["media"]):
-                continue
-            if any(m.get("reference_only") and m["key"] == prefix and self.cached(p, m) for m in p["media"]):
-                continue
-            found = []
-            reason = "页面留有视频封面，但未检索到对应的 MP4 存档。"
-            error_kind = "not_indexed"
+            found, reason, error_kind = [], "页面留有视频封面，但未检索到对应的 MP4 存档。", "not_indexed"
             try:
                 for records in self.client.cdx(prefix, "prefix"):
                     for record in records:
                         item = media_item(record["original"])
                         if item and item["key"].startswith(prefix) and item["kind"] in {"video", "hls"}:
-                            item["hint_timestamp"] = record["timestamp"]
-                            found.append(item)
+                            found.append({**item, "hint_timestamp": record["timestamp"]})
             except ArchiveError as e:
-                reason = str(e)
-                error_kind = "network"
+                reason, error_kind = str(e), "network"
             p["media"] = [m for m in p["media"] if not (m.get("reference_only") and m["key"] == prefix)]
             if found:
-                addition = blank_post(p["id"], self.handle)
-                addition["media"] = found
-                merge_post(p, addition)
+                merge_post(p, {**blank_post(p["id"], self.handle), "media": found})
             else:
-                p["media"].append({"key": prefix, "kind": "video", "urls": ["https://" + prefix], "status": "link_only", "path": "", "error": reason,
-                                   "reference_only": True, "archive_url": "https://web.archive.org/web/*/https://" + prefix + "*"})
-                p["media"][-1].update(error_kind=error_kind, checked_at=now())
-                p["media"][-1]["checked_context"] = media_context(p, p["media"][-1])
+                ref = {"key": prefix, "kind": "video", "urls": ["https://" + prefix], "status": "link_only", "path": "",
+                       "error": reason, "reference_only": True, "archive_url": f"https://web.archive.org/web/*/https://{prefix}*",
+                       "error_kind": error_kind, "checked_at": now()}
+                ref["checked_context"] = media_context(p, ref)
+                p["media"].append(ref)
             self.store.save_post(p)
+
     def run(self):
         try:
             with collection_lock(self.folder):
@@ -594,6 +572,7 @@ class Collector:
         finally:
             self.store.close()
             self.identities.close()
+
     def _scan_identities(self):
         try:
             previous = json.loads((self.folder / 'manifest.json').read_text(encoding='utf-8'))
@@ -615,29 +594,33 @@ class Collector:
         finally:
             self.progress(stage='export')
             manifest = export_collection(self.store, previous.get('status', 'partial'), previous.get('errors', []),
-                run_info={**previous.get('last_run', {}), 'identity_scan': report})
+                                         run_info={**previous.get('last_run', {}), 'identity_scan': report})
             self.progress(counts=manifest['counts'], work_pending=bool(report.get('remaining') or status == 'paused'))
         return status
+
     def _run_locked(self):
-        if self.options.get("mode") == "identity":
+        mode = self.options.get("mode", "full")
+        if mode == "identity":
             return self._scan_identities()
         status = "complete"
+        mode_labels = {'discover': '扩展查找帖子（先整理正文，媒体可随后补全）', 'rescue': '多源深度恢复', 'repair': '仅补全未恢复内容'}
         try:
-            self.log("开始本轮任务：" + ("扩展查找帖子（先整理正文，媒体可随后补全）" if self.options.get('mode')=='discover' else "多源深度恢复" if self.options.get('mode')=='rescue' else "仅补全未恢复内容" if self.options.get("mode") == "repair" else "完整检索与整理"))
-            self.log(f'本批最多检索 {self.budget.seconds / 60:g} 分钟 / {self.budget.max_requests} 次请求；媒体阶段连续 3 分钟无新增会提前结束。' + ('后台会按自动继续规则安排下一批。' if self.options.get('auto_continue') else '之后保存并打包，不自动开启下一批。'))
+            self.log("开始本轮任务：" + mode_labels.get(mode, "完整检索与整理"))
+            self.log(f'本批最多检索 {self.budget.seconds / 60:g} 分钟 / {self.budget.max_requests} 次请求；媒体阶段连续 3 分钟无新增会提前结束。'
+                     + ('后台会按自动继续规则安排下一批。' if self.options.get('auto_continue') else '之后保存并打包，不自动开启下一批。'))
             self.checkpoint("running")
             self.progress(stage="repair", completed=0, total=0)
-            if self.options.get('mode', 'full') in {'full', 'discover'}:
+            if mode in {'full', 'discover'}:
                 self.progress(stage='identity', completed=0, total=0)
                 self.run_info['identity_scan'] = self.identities.scan(self.identity_check, self.progress)
             self.progress(stage='repair', completed=0, total=0)
             self.repair_cache()
-            if self.options.get('mode', 'full') in {'full', 'discover'}:
+            if mode in {'full', 'discover'}:
                 from shiguangji.collect.identity_discovery import discover_aliases
                 discover_aliases(self)
             from shiguangji.collect.local_aliases import reuse_local_aliases
             reuse_local_aliases(self)
-            if self.options.get("mode") not in {"repair","rescue"}:
+            if mode not in {"repair", "rescue"}:
                 if self.options.get('_skip_index') and not self.identity_pending():
                     self.index_ok = self.index_expected
                 else:
@@ -645,7 +628,7 @@ class Collector:
                     self.index()
             self.checkpoint("running")
             if not self.index_ok and not self.store.db.execute("SELECT 1 FROM captures LIMIT 1").fetchone() and not self.store.posts():
-                if self.options.get('mode') in {'repair', 'rescue'}:
+                if mode in {'repair', 'rescue'}:
                     self.issue('未发现帖子', self.handle, '此合集还没有可补全的帖子。请先点击“扩展查找帖子”或“开始整理”。')
                 status = "failed"
             else:
@@ -654,19 +637,14 @@ class Collector:
                     recover_posts(self)
                     self.progress(stage="pages", completed=0, total=0)
                     self.pages()
-                if not self.options.get('_skip_pages') and not self.options.get("max_pages") and self.options.get("mode") not in {"repair","rescue"}:
-                    self.linked_pages()
-                    self.pages()
-                if self.options.get('mode', 'full') in {'full', 'discover'}:
-                    # The first page may be the first usable numeric ID. Search
-                    # that identity before media work consumes the batch budget.
+                    if not self.options.get("max_pages") and mode not in {"repair", "rescue"}:
+                        self.linked_pages()
+                        self.pages()
+                if mode in {'full', 'discover'}:
                     discover_aliases(self)
                 self.checkpoint("running")
-                phases = []
-                if self.options.get('mode') not in {'rescue', 'discover'}:
-                    phases.append('media')
-                if self.options.get('mode') != 'discover' and (self.options.get('multi_source') or self.options.get('mode') == 'rescue'):
-                    phases.append('sources')
+                phases = [p for p, ok in (('media', mode not in {'rescue', 'discover'}),
+                                          ('sources', mode != 'discover' and (self.options.get('multi_source') or mode == 'rescue'))) if ok]
                 if len(phases) == 2 and self.setting('batch_next_phase') == 'sources':
                     phases.reverse()
                 for phase in phases:
@@ -688,7 +666,8 @@ class Collector:
             self.progress(message=str(error))
         except RunLimit as error:
             status = 'paused'
-            self.log(f'{error}；本批新增 {len(self.budget.saved_paths)} 个媒体文件。' + ('未完成项目已保留，后台将判断是否自动继续。' if self.options.get('auto_continue') else '未完成项目已保留，手动点击补全可继续。'))
+            self.log(f'{error}；本批新增 {len(self.budget.saved_paths)} 个媒体文件。'
+                     + ('未完成项目已保留，后台将判断是否自动继续。' if self.options.get('auto_continue') else '未完成项目已保留，手动点击补全可继续。'))
         except Cancelled:
             status = "paused"
             self.budget.code, self.budget.reason = 'user_pause', '已请求暂停并保存'

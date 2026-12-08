@@ -12,8 +12,8 @@ import tempfile
 from shiguangji.core.atomic_io import replace_file
 # Read helpers live in core so lower tiers can use them; re-exported for existing callers.
 from shiguangji.core.stored_text import (  # noqa: F401
-    CHUNK, MAX_TEXT, copy_stored, digest_stored, exists, logical_stat, matches, open_stored,
-    packed_path, read_bytes, read_text, safe)
+    CHUNK, MAX_TEXT, copy_stored, digest_stored, exists, file_sha256, file_stamp, logical_stat,
+    matches, open_stored, packed_path, read_bytes, read_text, safe, stat_and_digest)
 from shiguangji.storage.storage_guard import require_space
 
 
@@ -30,11 +30,10 @@ def _check_gzip(path, expected, size):
 
 
 def _stamp(path):
-    st = path.stat()
-    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+    return tuple(file_stamp(path))
 
 
-def compress_file(path, root, expected=None):
+def compress_file(path, root, expected=None, *, sync=True):
     """Verify a durable gzip before removing its unchanged plain original.
 
     Callers hold the collection lock for mutable pages. Backup objects are
@@ -65,8 +64,9 @@ def compress_file(path, root, expected=None):
                     for block in iter(lambda: reader.read(CHUNK), b''):
                         value.update(block)
                         zipped.write(block)
-            output.flush()
-            os.fsync(output.fileno())
+            if sync:
+                output.flush()
+                os.fsync(output.fileno())
         sha = value.hexdigest()
         if expected is not None and sha != expected:
             raise ValueError('原文件摘要不匹配，未替换')
@@ -77,8 +77,9 @@ def compress_file(path, root, expected=None):
         _check_gzip(temporary, sha, before[0])
         os.utime(temporary, ns=(path.stat().st_atime_ns, before[1]))
         replace_file(temporary, compressed)
-        # The final location is also read back, before releasing the original.
-        _check_gzip(compressed, sha, before[0])
+        if sync:
+            # The final location is also read back, before releasing the original.
+            _check_gzip(compressed, sha, before[0])
         if before != _stamp(path):
             raise ValueError('原文件正在变化，保留两份副本')
         size = compressed.stat().st_size
@@ -89,15 +90,20 @@ def compress_file(path, root, expected=None):
 
 
 def write_bytes(path, data):
-    """Publish new raw text, then compress if it saves space, under caller lock."""
+    """Publish new raw text directly in compressed form when it saves space."""
     from shiguangji.core.atomic_io import atomic_write_bytes
     path = Path(path)
     safe(path, path.parent)
-    safe(packed_path(path), path.parent)
-    atomic_write_bytes(path, data)
-    result = compress_file(path, path.parent)
-    if result['status'] in {'unchanged', 'too_large'}:
-        packed_path(path).unlink(missing_ok=True)
+    packed = safe(packed_path(path), path.parent)
+    if len(data) <= MAX_TEXT:
+        compressed = gzip.compress(data, compresslevel=5, mtime=0)
+        if len(compressed) + 64 < len(data):
+            require_space(path, len(compressed))
+            atomic_write_bytes(packed, compressed, sync=False)
+            path.unlink(missing_ok=True)
+            return
+    atomic_write_bytes(path, data, sync=False)
+    packed.unlink(missing_ok=True)
 
 
 def write_text(path, text):

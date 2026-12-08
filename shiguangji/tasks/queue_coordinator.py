@@ -11,16 +11,11 @@ from shiguangji.tasks.task_queue import TaskQueue, retry_epoch
 
 
 def canonical_handle(base, handle):
-    return platform_for(handle).canonical(base,handle)
+    return platform_for(handle).canonical(base, handle)
 
 
 class QueueCoordinator:
-    """Mixin owning the persistent queue and task history.
-
-    Relies on TaskService for ``base``, ``lock``, ``job``, ``stopping``, ``options_for``,
-    ``progress``, ``collection_busy`` and ``start``. Methods stay on the service so callers
-    (and tests) can keep using and patching ``TaskService`` attributes.
-    """
+    """Mixin owning the persistent queue and task history."""
 
     def schedule_queue_retry(self):
         if self.retry_timer:
@@ -29,6 +24,7 @@ class QueueCoordinator:
         due = self.task_queue().next_retry()
         if self.stopping.is_set() or self.job.get('running') or self.task_queue().data['state'] != 'running' or not due:
             return
+
         def wake():
             with self.lock:
                 self.retry_timer = None
@@ -37,8 +33,9 @@ class QueueCoordinator:
                         self.advance_queue()
                     except Exception as error:
                         self.task_queue().pause('retry_error')
-                        self.progress(message='自动重试启动失败，队列已暂停：'+str(error)[:200])
-        self.retry_timer = threading.Timer(max(1, min(60, retry_epoch(due)-time.time())), wake)
+                        self.progress(message='自动重试启动失败，队列已暂停：' + str(error)[:200])
+
+        self.retry_timer = threading.Timer(max(1, min(60, retry_epoch(due) - time.time())), wake)
         self.retry_timer.daemon = True
         self.retry_timer.start()
 
@@ -48,7 +45,7 @@ class QueueCoordinator:
             return False
         with self.lock:
             try:
-                raw = json.loads((self.base/'.task-queue.json').read_text(encoding='utf-8'))
+                raw = json.loads((self.base / '.task-queue.json').read_text(encoding='utf-8'))
             except (OSError, ValueError):
                 return False
             if (self.job.get('running') or not self.job.get('interrupted') or self.job.get('run_id') != run_id
@@ -76,7 +73,7 @@ class QueueCoordinator:
         with self.lock:
             result = self.task_history().search(params)
             for item in result['items']:
-                corrected = self.reconcile_summary({**item, 'run_id':item['id']})
+                corrected = self.reconcile_summary({**item, 'run_id': item['id']})
                 if corrected.get('reason') != item.get('reason'):
                     item.update(reason=corrected['reason'], message=corrected['reason_text'])
             return result
@@ -96,13 +93,10 @@ class QueueCoordinator:
                 raise CollectionBusy('该合集正在被其他进程使用，请稍后重试。')
             if item['state'] == 'running':
                 raise ValueError('该任务仍在运行，请刷新记录后重试。')
-            # Recorded runs have complete options. Older evidence does not;
-            # preserve its known mode but use current settings for unknown keys.
             options = self.options_for({**current_options, **item['options'],
-                                        'mode':'full' if item['mode'] == 'zip' else item['mode'],
-                                        'proxy':current_options.get('proxy', '')})
-            folder = self.base / handle
-            exists = (folder / 'manifest.json').is_file()
+                                        'mode': 'full' if item['mode'] == 'zip' else item['mode'],
+                                        'proxy': current_options.get('proxy', '')})
+            exists = (self.base / handle / 'manifest.json').is_file()
             zip_only = item['mode'] == 'zip' or item.get('reason') == 'zip_failed'
             if zip_only and not exists:
                 raise ValueError('合集已不存在，无法重新打包；请重新添加博主。')
@@ -112,10 +106,9 @@ class QueueCoordinator:
                            if i['username'] == handle and i['state'] in {'pending', 'paused', 'running'}), None)
             if queued and queued['state'] == 'running':
                 raise ValueError('该博主仍在运行队列中，请先暂停队列并等待保存。')
-            # A narrow retry must not consume a queued full archive for the same account.
             queue_id = queued['id'] if queued and not zip_only and options['mode'] == 'full' else None
             self.start(handle, options, zip_only=zip_only, queue_id=queue_id)
-            return {'username':handle, 'run_id':self.job['run_id']}
+            return {'username': handle, 'run_id': self.job['run_id']}
 
     def save_history_result(self):
         identity = None
@@ -123,7 +116,6 @@ class QueueCoordinator:
             if self.job.get('username'):
                 identity = platform_for(self.job['username']).identity(self.base, self.job['username'])
         except (OSError, ValueError):
-            # Identity metadata must not prevent recording a task's outcome.
             pass
         try:
             self.task_history().finish(self.job, identity)
@@ -131,7 +123,6 @@ class QueueCoordinator:
             self.progress(message='任务结果已保留，但历史记录暂未保存：' + str(error)[:200])
 
     def advance_queue(self):
-        """Called under self.lock, after the previous worker released its sleep guard."""
         from shiguangji.tasks.job_dispatch import dispatch
         if self.task_queue().data.get('state') == 'running' and not self.job.get('running'):
             try:
@@ -140,15 +131,15 @@ class QueueCoordinator:
                 self.task_queue().pause('storage_low')
                 self.progress(message=str(error))
                 return
+
         def prepare(item):
             try:
-                return (canonical_handle(self.base, item['username']),
-                        self.options_for({**item['options'], 'auto_continue':True}))
+                return canonical_handle(self.base, item['username']), self.options_for({**item['options'], 'auto_continue': True})
             except Exception as error:
                 self.task_history().failed_start(item, str(error))
                 raise
-        dispatch(self.task_queue(), prepare, self.start,
-                 lambda: not self.job.get('running') and not self.stopping.is_set())
+
+        dispatch(self.task_queue(), prepare, self.start, lambda: not self.job.get('running') and not self.stopping.is_set())
         self.schedule_queue_retry()
 
     def pause_queue(self):

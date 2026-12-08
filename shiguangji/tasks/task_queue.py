@@ -2,16 +2,16 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import re
-import uuid
 import time
-import math
+import uuid
 
 from shiguangji.core.archive_support import now
 from shiguangji.core.atomic_io import atomic_write_text
-from shiguangji.platforms.platform_accounts import collection_key as username, account_input, account_info
-from shiguangji.tasks.task_status import retry_limit_summary, REASONS
+from shiguangji.platforms.platform_accounts import account_info, account_input, collection_key as username
+from shiguangji.tasks.task_status import REASONS, retry_limit_summary
 
 OPEN = {'pending', 'running', 'paused'}
 TERMINAL = {'finished', 'failed'}
@@ -41,16 +41,24 @@ def parse_handles(value, platform="x"):
     result = []
     for index, part in enumerate(parts, 1):
         try:
-            result.append(account_input(part,platform))
+            result.append(account_input(part, platform))
         except ValueError as error:
             raise ValueError(f'第 {index} 项格式有误（{part[:60]}）：{error}') from error
     return result
 
 
+def _trim_terminal(data):
+    keep = {i['id'] for i in [i for i in data['items'] if i['state'] in TERMINAL][-100:]}
+    data['items'] = [i for i in data['items'] if i['state'] in OPEN or i['id'] in keep]
+
+
+def _has_open(data):
+    return any(i['state'] in OPEN for i in data['items'])
+
+
 class TaskQueue:
     def __init__(self, path):
-        self.path = Path(path)
-        self.error = ''
+        self.path, self.error = Path(path), ''
         self.data = {'schema': 1, 'state': 'idle', 'reason': '', 'items': [], 'receipts': []}
         if not self.path.exists():
             return
@@ -58,7 +66,7 @@ class TaskQueue:
             if self.path.stat().st_size > 2 * 1024 * 1024:
                 raise ValueError('文件过大')
             data = json.loads(self.path.read_text(encoding='utf-8'))
-            if data.get('schema') != 1 or data['state'] not in {'idle','running','paused','finished'}:
+            if data.get('schema') != 1 or data['state'] not in {'idle', 'running', 'paused', 'finished'}:
                 raise ValueError('格式不支持')
             if not isinstance(data['items'], list) or len(data['items']) > 200:
                 raise ValueError('项目列表无效')
@@ -66,19 +74,17 @@ class TaskQueue:
             for item in data['items']:
                 if (not isinstance(item, dict) or item['state'] not in OPEN | TERMINAL
                         or not re.fullmatch(r'[a-f0-9]{32}', item['id']) or item['id'] in ids
-                        or username(item['username']) != item['username']
-                        or not isinstance(item['options'], dict)):
+                        or username(item['username']) != item['username'] or not isinstance(item['options'], dict)):
                     raise ValueError('项目格式无效')
                 ids.add(item['id'])
-                if (type(item.get('retry_rounds',0)) is not int or not 0 <= item.get('retry_rounds',0) <= MAX_RETRY_ROUNDS
-                        or not isinstance(item.get('retry_started',0),(int,float))
-                        or not math.isfinite(item.get('retry_started',0))
+                if (type(item.get('retry_rounds', 0)) is not int or not 0 <= item.get('retry_rounds', 0) <= MAX_RETRY_ROUNDS
+                        or not isinstance(item.get('retry_started', 0), (int, float))
+                        or not math.isfinite(item.get('retry_started', 0))
                         or ('next_retry_at' in item and not retry_epoch(item['next_retry_at']))):
                     raise ValueError('自动重试记录无效')
             if not isinstance(data.get('receipts', []), list):
                 raise ValueError('提交记录无效')
-            # A service restart never starts network work automatically.
-            if any(i['state'] in OPEN for i in data['items']):
+            if _has_open(data):
                 data.update(state='paused', reason='restart')
             for item in data['items']:
                 if item['state'] == 'running':
@@ -99,7 +105,7 @@ class TaskQueue:
             raise ValueError('提交编号无效，请刷新页面后重试。')
         data = deepcopy(self.data)
         for receipt in data.get('receipts', []):
-            if receipt['id'] == request_id and request_id:
+            if request_id and receipt['id'] == request_id:
                 return {**receipt['result'], 'replayed': True}
         active = {i['username'] for i in data['items'] if i['state'] in OPEN}
         added = duplicates = 0
@@ -113,20 +119,17 @@ class TaskQueue:
             added += 1
         if len(active) > 100:
             raise ValueError('队列最多保留 100 个待处理账号，请等部分完成后再添加。')
-        # Keep up to 100 recent results without removing pending work.
-        keep = {i['id'] for i in data['items'] if i['state'] in TERMINAL}
-        keep = set([i['id'] for i in data['items'] if i['id'] in keep][-100:])
-        data['items'] = [i for i in data['items'] if i['state'] in OPEN or i['id'] in keep]
-        if added and data['state'] in {'idle','finished'}:
+        _trim_terminal(data)
+        if added and data['state'] in {'idle', 'finished'}:
             data.update(state='running', reason='')
         result = {'added': added, 'duplicates': duplicates}
         if request_id:
-            data['receipts'] = (data.get('receipts', []) + [{'id':request_id, 'result':result}])[-100:]
+            data['receipts'] = (data.get('receipts', []) + [{'id': request_id, 'result': result}])[-100:]
         self.commit(data)
         return result
 
     def pause(self, reason='user_pause'):
-        if not any(i['state'] in OPEN for i in self.data['items']):
+        if not _has_open(self.data):
             return
         data = deepcopy(self.data)
         data.update(state='paused', reason=reason)
@@ -137,7 +140,7 @@ class TaskQueue:
         for item in data['items']:
             if item['state'] == 'paused':
                 item['state'] = 'pending'
-        data.update(state='running' if any(i['state'] in OPEN for i in data['items']) else 'finished', reason='')
+        data.update(state='running' if _has_open(data) else 'finished', reason='')
         self.commit(data)
 
     def remove(self, item_id):
@@ -148,7 +151,7 @@ class TaskQueue:
         if found['state'] == 'running':
             raise ValueError('请先暂停队列并等待当前账号保存完成，再移除。')
         data['items'].remove(found)
-        if not any(i['state'] in OPEN for i in data['items']):
+        if not _has_open(data):
             data.update(state='finished' if data['items'] else 'idle', reason='')
         self.commit(data)
 
@@ -176,9 +179,6 @@ class TaskQueue:
         return bool(item and retry_limit_reached(item, retry_epoch(due), time.time()))
 
     def reconcile(self, outcome):
-        # Old releases exported a retry promise before the queue enforced its
-        # cap. Correct the read view only for the exact terminal run; keep all
-        # saved files and newer runs untouched.
         if outcome.get('state') == 'finished' and outcome.get('reason') == 'retry_cooldown' and outcome.get('run_id'):
             if any(i.get('run_id') == outcome['run_id'] and i['state'] == 'finished'
                    and i.get('retry_exhausted') for i in self.data['items']):
@@ -189,15 +189,12 @@ class TaskQueue:
         if any(i['username'] == handle and i['state'] in OPEN for i in self.data['items']):
             return False
         data = deepcopy(self.data)
-        item = {'id':uuid.uuid4().hex, 'username':handle, 'options':{
-            k:v for k,v in options.items() if not k.startswith('_')}, 'added_at':now()}
-        if not self._defer(item, outcome):
-            return False
-        if sum(i['state'] in OPEN for i in data['items']) >= 100:
+        item = {'id': uuid.uuid4().hex, 'username': handle,
+                'options': {k: v for k, v in options.items() if not k.startswith('_')}, 'added_at': now()}
+        if not self._defer(item, outcome) or sum(i['state'] in OPEN for i in data['items']) >= 100:
             return False
         data['items'].append(item)
-        completed = [i['id'] for i in data['items'] if i['state'] in TERMINAL][-100:]
-        data['items'] = [i for i in data['items'] if i['state'] in OPEN or i['id'] in completed]
+        _trim_terminal(data)
         if data['state'] != 'paused':
             data.update(state='running', reason='')
         self.commit(data)
@@ -208,32 +205,26 @@ class TaskQueue:
         if outcome.get('state') == 'finished' and outcome.get('reason') == 'retry_limit':
             item.update(retry_exhausted=True, message=REASONS['retry_limit'])
             return False
-        due = retry_epoch(outcome.get('next_retry_at'))
-        current = time.time()
-        start = item.get('retry_started', current)
-        rounds = item.get('retry_rounds', 0)
+        due, current = retry_epoch(outcome.get('next_retry_at')), time.time()
+        start, rounds = item.get('retry_started', current), item.get('retry_rounds', 0)
         if (outcome.get('state') != 'finished' or outcome.get('reason') != 'retry_cooldown'
-                or not outcome.get('automatic_retry')
-                or not item.get('options', {}).get('auto_continue', True) or not due):
+                or not outcome.get('automatic_retry') or not item.get('options', {}).get('auto_continue', True) or not due):
             return False
         due = max(current + 60, due)
         if retry_limit_reached(item, due, current):
-            item['message'] = REASONS['retry_limit']
-            item['retry_exhausted'] = True
-            item['outcome'] = retry_limit_summary(outcome)
+            item.update(message=REASONS['retry_limit'], retry_exhausted=True, outcome=retry_limit_summary(outcome))
             item.pop('next_retry_at', None)
             return False
-        item.update(state='pending', retry_started=start, retry_rounds=rounds+1,
-                    next_retry_at=datetime.fromtimestamp(due,timezone.utc).isoformat().replace('+00:00','Z'),
-                    message=f'等待来源恢复，自动重试 {rounds+1}/{MAX_RETRY_ROUNDS}；期间先处理其他账号。')
+        item.update(state='pending', retry_started=start, retry_rounds=rounds + 1,
+                    next_retry_at=datetime.fromtimestamp(due, timezone.utc).isoformat().replace('+00:00', 'Z'),
+                    message=f'等待来源恢复，自动重试 {rounds + 1}/{MAX_RETRY_ROUNDS}；期间先处理其他账号。')
         return True
 
     def mark_running(self, item_id, handle, run_id):
         data = deepcopy(self.data)
         item = next(i for i in data['items'] if i['id'] == item_id)
-        item.pop('outcome', None)
-        item.pop('finished_at', None)
-        item.pop('next_retry_at', None)
+        for key in ('outcome', 'finished_at', 'next_retry_at'):
+            item.pop(key, None)
         item.update(state='running', username=handle, run_id=run_id, started_at=now(), message='')
         self.commit(data)
 
@@ -243,14 +234,14 @@ class TaskQueue:
         if not item:
             return
         state = outcome['state']
-        item.update(state='finished' if state == 'finished' else 'paused' if state in {'paused','interrupted'} else 'failed',
-                    outcome={k:outcome.get(k) for k in ('state','reason','label','result_label','counts','finished_at','mode')},
-                    message=outcome.get('reason_text',''), finished_at=now())
+        item.update(state='finished' if state == 'finished' else 'paused' if state in {'paused', 'interrupted'} else 'failed',
+                    outcome={k: outcome.get(k) for k in ('state', 'reason', 'label', 'result_label', 'counts', 'finished_at', 'mode')},
+                    message=outcome.get('reason_text', ''), finished_at=now())
         if not stopping:
             self._defer(item, outcome)
         if item['state'] == 'paused' or stopping:
-            data.update(state='paused', reason='shutdown' if stopping else outcome.get('reason','user_pause'))
-        if not any(i['state'] in OPEN for i in data['items']):
+            data.update(state='paused', reason='shutdown' if stopping else outcome.get('reason', 'user_pause'))
+        if not _has_open(data):
             data.update(state='finished', reason='')
         self.commit(data)
 
@@ -260,19 +251,16 @@ class TaskQueue:
         item = next((i for i in data['items'] if i['id'] == item_id and i['state'] == 'pending'), None)
         if item is None:
             raise ValueError('队列启动状态已变化，已停止派发。')
-        item.update(state='failed', outcome=deepcopy(outcome),
-                    message=outcome.get('reason_text',''), finished_at=now())
-        if not any(i['state'] in OPEN for i in data['items']):
+        item.update(state='failed', outcome=deepcopy(outcome), message=outcome.get('reason_text', ''), finished_at=now())
+        if not _has_open(data):
             data.update(state='finished', reason='')
         self.commit(data)
 
     def public(self):
-        items = [{**{k:v for k,v in item.items() if k != 'options'}, **account_info(item['username'])} for item in self.data['items']]
+        items = [{**{k: v for k, v in item.items() if k != 'options'}, **account_info(item['username'])} for item in self.data['items']]
         for item in items:
             if item.get('retry_exhausted') and item['state'] == 'finished':
-                item['outcome'] = retry_limit_summary(item.get('outcome', {}))
-                item['message'] = REASONS['retry_limit']
-        counts = {state:sum(i['state'] == state for i in items) for state in OPEN | TERMINAL}
-        return {'state':self.data['state'], 'reason':self.data.get('reason',''),
-                'items':items, 'counts':counts, 'error':self.error,
-                'next_retry_at':self.next_retry() if self.data['state']=='running' else ''}
+                item.update(outcome=retry_limit_summary(item.get('outcome', {})), message=REASONS['retry_limit'])
+        return {'state': self.data['state'], 'reason': self.data.get('reason', ''), 'items': items,
+                'counts': {s: sum(i['state'] == s for i in items) for s in OPEN | TERMINAL},
+                'error': self.error, 'next_retry_at': self.next_retry() if self.data['state'] == 'running' else ''}
