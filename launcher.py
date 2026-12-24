@@ -79,19 +79,25 @@ def bind_error(port):
     return None
 
 
+FALLBACK_PORTS = (8765, 8766, 8767, 8768, 8769, 8770)
+
+
 def start_automatic(root=ROOT):
     """Default launches follow the saved port; fallback only after a confirmed bind failure."""
     with launch_lock(root, "auto"):
-        port = active_port(root)
-        try:
-            health = start_background(root, port)
-        except BackgroundExitError:
-            reason = bind_error(port) if port == 8765 else None
-            if reason is None:
-                raise
-            print(f"Port 8765 cannot be used ({reason}). Trying http://127.0.0.1:8766")
-            port = 8766
-            health = start_background(root, port)
+        primary = active_port(root)
+        candidates = [primary, *(p for p in FALLBACK_PORTS if p != primary)]
+        health, port = None, primary
+        for index, candidate in enumerate(candidates):
+            port = candidate
+            try:
+                health = start_background(root, port)
+                break
+            except BackgroundExitError:
+                reason = bind_error(port)
+                if reason is None or index + 1 == len(candidates):
+                    raise
+                print(f"Port {port} cannot be used ({reason}). Trying http://127.0.0.1:{candidates[index + 1]}")
         if isinstance(health, dict):
             expected = os.path.normcase(str(Path(root).resolve() / "collections"))
             if (actual := health.get("data_dir")) and os.path.normcase(str(actual)) != expected:

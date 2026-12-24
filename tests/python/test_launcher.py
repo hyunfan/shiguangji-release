@@ -112,6 +112,21 @@ class LauncherTests(unittest.TestCase):
                 bind.assert_not_called()
                 browser.assert_called_once_with('http://127.0.0.1:8766')
 
+    def test_recorded_port_bind_failure_falls_back_to_available_port(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            launcher.remember_port(root, 8766)
+            health = {'app': 'x-wayback-library', 'data_dir': str(root / 'collections')}
+            with patch.object(launcher, 'ROOT', root), \
+                 patch.object(launcher, 'start_background', side_effect=[launcher.BackgroundExitError('occupied'), health]) as start, \
+                 patch.object(launcher, 'bind_error', return_value=PermissionError(10013, 'denied')) as bind, \
+                 patch.object(launcher.webbrowser, 'open', return_value=True) as browser, patch('sys.stdout', new=io.StringIO()):
+                self.assertEqual(launcher.main([]), 0)
+                self.assertEqual([call.args for call in start.call_args_list], [(root, 8766), (root, 8765)])
+                bind.assert_called_once_with(8766)
+                browser.assert_called_once_with('http://127.0.0.1:8765')
+            self.assertEqual(launcher.active_port(root), 8765)
+
     def test_explicit_port_does_not_fallback_on_failure(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(launcher, 'ROOT', Path(folder)), \
              patch.object(launcher, 'start_background', side_effect=launcher.BackgroundExitError('blocked')) as start, \
