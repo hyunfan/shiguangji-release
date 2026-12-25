@@ -15,6 +15,7 @@ X_HOSTS = {"twitter.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.co
 MEDIA_HOSTS = {"pbs.twimg.com", "video.twimg.com", "abs.twimg.com", "p.twimg.com"}
 IMAGE_EXT_RE = re.compile(r"\.(jpg|jpeg|png|gif|webp|avif)$", re.I)
 VIDEO_PREFIX_RE = re.compile(r"^(video\.twimg\.com/(?:ext_tw_video|amplify_video)/[0-9]+/)")
+_STYLE_URL_RE = re.compile(r'url\(\s*(?:"([^")]+)"|\'([^\')]+)\'|([^)\s"\']+))\s*\)', re.I)
 TEXT_PRIORITY = {"public_metadata": 0, "metadata": 1, "html": 2, "json": 2, "json_ld": 2,
                  "extended_tweet": 3, "note_tweet": 4}
 GENERIC_DESCRIPTIONS = {
@@ -286,8 +287,14 @@ def api_v2_posts(payload, handle):
             _dated(p, tweet.get("created_at"))
             retweet = any(ref.get("type") == "retweeted" for ref in _dict_items(tweet.get("referenced_tweets")))
             attachments = mapping(tweet.get("attachments"))
-            keys = attachments.get("media_keys")
-            if not retweet and not attachments.get("media_source_tweet") and isinstance(keys, list):
+            keys = list(attachments.get("media_keys") or []) if isinstance(attachments.get("media_keys"), list) else []
+            for url_entry in _dict_items(mapping(tweet.get("entities")).get("urls")):
+                mkey = url_entry.get("media_key")
+                expanded = str(url_entry.get("expanded_url") or "")
+                exp_pid = post_id(expanded) if expanded else ""
+                if isinstance(mkey, str) and mkey and (not exp_pid or exp_pid == pid):
+                    keys.append(mkey)
+            if not retweet and not attachments.get("media_source_tweet") and not attachments.get("media_source_tweet_id") and keys:
                 for key in dict.fromkeys(k for k in keys if isinstance(k, str)):
                     entry = media_by_key.get(key)
                     if not entry or key in ambiguous_media or not media_belongs_to_post(entry, pid):
@@ -380,7 +387,9 @@ def _html_container_posts(page, nodes):
                 _dated(p, x.attrs.get("datetime") or x.attrs.get("data-time-ms") or x.attrs.get("data-time"))
             for srcset in (x.attrs.get("srcset", ""), x.attrs.get("data-srcset", "")):
                 _attach(p, [link(c.strip().split()[0]) for c in srcset.split(",") if c.strip()])
-        _attach(p, [link(x.attrs[k]) for x in descendants for k in ("src", "data-image-url", "poster", "data-src", "data-video-url", "data-full-url", "href") if k in x.attrs])
+            if (style := x.attrs.get("style", "")) and "url(" in style.lower():
+                _attach(p, [link(next(g for g in m if g)) for m in _STYLE_URL_RE.findall(style) if any(m)])
+        _attach(p, [link(x.attrs[k]) for x in descendants for k in ("src", "data-image-url", "poster", "data-poster", "data-src", "data-video-url", "data-media-url", "data-full-url", "data-original", "href") if k in x.attrs])
         page.add(p)
 
 
@@ -432,6 +441,32 @@ def _json_ld_post(page, obj):
         page.add(p)
 
 
+def _card_media_entries(card):
+    """Extract media entries from a tweet's own card/unified_card binding values."""
+    legacy = mapping(mapping(card).get("legacy")) or mapping(card)
+    raw_bindings = legacy.get("binding_values")
+    bindings = {}
+    if isinstance(raw_bindings, dict):
+        bindings = {k: v for k, v in raw_bindings.items() if isinstance(v, dict)}
+    elif isinstance(raw_bindings, list):
+        for entry in raw_bindings:
+            if isinstance(entry, dict) and isinstance(entry.get("key"), str) and isinstance(entry.get("value"), dict):
+                bindings[entry["key"]] = entry["value"]
+    entries, image_urls = [], []
+    if isinstance(unified := mapping(bindings.get("unified_card")).get("string_value"), str) and unified.startswith("{"):
+        try:
+            parsed = json.loads(unified)
+        except (ValueError, RecursionError):
+            parsed = {}
+        media_entities = mapping(parsed.get("media_entities"))
+        entries.extend(v for v in media_entities.values() if isinstance(v, dict))
+    for key in ("photo_image_full_size_original", "photo_image_full_size", "player_image_original", "player_image", "thumbnail_image_original"):
+        url = mapping(mapping(bindings.get(key)).get("image_value")).get("url")
+        if isinstance(url, str) and url:
+            image_urls.append(url)
+    return entries, image_urls
+
+
 def _legacy_tweet_post(page, obj, users):
     """A REST/GraphQL tweet object by the target handle, or None."""
     handle = page.handle
@@ -462,10 +497,15 @@ def _legacy_tweet_post(page, obj, users):
                 entries.extend(media)
     # Legacy reposts can repeat the original author's attachments at
     # the outer level, even without source_status_id on each entry.
-    if any(container.get(key) for container in (obj, legacy)
-           for key in ('retweeted_status', 'retweeted_status_result',
-                       'retweeted_status_id', 'retweeted_status_id_str')):
+    is_retweet = any(container.get(key) for container in (obj, legacy)
+                     for key in ('retweeted_status', 'retweeted_status_result',
+                                 'retweeted_status_id', 'retweeted_status_id_str'))
+    card_urls = []
+    if is_retweet:
         entries = []
+    elif card := (obj.get("card") or legacy.get("card")):
+        card_entries, card_urls = _card_media_entries(card)
+        entries.extend(card_entries)
     for entry in entries:
         if not media_belongs_to_post(entry, pid):
             continue
@@ -474,6 +514,8 @@ def _legacy_tweet_post(page, obj, users):
         # Preserve every MP4 rendition, so a missing high-quality capture can fall back.
         for v in sorted(variants, key=_variant_bitrate, reverse=True):
             _attach(p, [v.get("url", "")])
+    if card_urls:
+        _attach(p, card_urls)
     return p
 
 
@@ -505,7 +547,13 @@ def _metadata_post(page, nodes, target_pid):
         p["text"] = description
         p["text_source"] = "metadata"
     _dated(p, meta.get("article:published_time"))
-    _attach(p, [page.link(v) for k, v in meta_entries if k in {"og:image", "og:video", "og:video:url", "og:video:secure_url", "twitter:image", "twitter:image:src", "twitter:player:stream"}])
+    _attach(p, [page.link(v) for k, v in meta_entries if k in {
+        "og:image", "og:image:url", "og:image:secure_url",
+        "og:video", "og:video:url", "og:video:secure_url",
+        "twitter:image", "twitter:image:src", "twitter:image:url",
+        "twitter:image0", "twitter:image1", "twitter:image2", "twitter:image3",
+        "twitter:player:stream", "twitter:video",
+    }])
     page.add(p)
 
 

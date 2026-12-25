@@ -82,7 +82,8 @@ class SourceClient(CancellableClient):
         if host in self.blocked:
             raise SourceError(f'{host} 本轮连续连接失败，暂时停止请求；下轮可重试。', request_sent=False)
         sent, last_status = False, 0
-        for attempt in range(2):
+        max_attempts = 3 if host == 'index.commoncrawl.org' else 2
+        for attempt in range(max_attempts):
             self.check()
             if self.requests >= self.max_requests:
                 if self.budget:
@@ -113,8 +114,6 @@ class SourceClient(CancellableClient):
                 pause = min(60, max(3 * (attempt + 1), self.retry_after_header(error, 3 * (attempt + 1)))) if is_http else 3 * (attempt + 1)
                 if is_http:
                     error.close()
-                if self.retry_policy:
-                    self.retry_policy.failure(url, status, pause)
                 if transient:
                     self.failures[host] = self.failures.get(host, 0) + 1
                     if self.failures[host] >= (5 if host == 'index.commoncrawl.org' else 3):
@@ -122,7 +121,9 @@ class SourceClient(CancellableClient):
                 else:
                     # A definite HTTP answer proves reachability (e.g. CDX 404 empty result).
                     self.failures[host] = 0
-                if not transient or attempt == 1 or host in self.blocked:
+                if not transient or attempt + 1 == max_attempts or host in self.blocked:
+                    if self.retry_policy:
+                        self.retry_policy.failure(url, status, pause)
                     raise SourceError(f'{host} 请求失败：HTTP {status}' if status else f'{host} 连接失败：{type(error).__name__}', status) from error
                 self.log(f'{host} 暂时不可用，{pause} 秒后重试。')
                 self.wait(pause)

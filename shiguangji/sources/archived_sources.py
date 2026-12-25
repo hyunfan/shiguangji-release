@@ -45,6 +45,13 @@ def endpoint_kind(url, pid, handle):
             return "player" if match and match[1] == pid else ""
         if u.hostname == "nitter.net":
             return "nitter" if re.fullmatch(rf"/{re.escape(handle)}/status/{re.escape(pid)}/?", u.path, re.I) else ""
+        if u.hostname in {"api.fxtwitter.com", "api.vxtwitter.com"}:
+            if re.fullmatch(rf"/{re.escape(handle)}/status/{re.escape(pid)}/?", u.path, re.I):
+                return "fxtwitter" if u.hostname == "api.fxtwitter.com" else "vxtwitter"
+            return ""
+        if u.hostname == "api.twitter.com" and u.path == "/1.1/statuses/show.json":
+            query = parse_qs(u.query, keep_blank_values=True, max_num_fields=50)
+            return "statuses_show" if query.get("id") == [pid] else ""
         if u.hostname in SYNDICATION_HOSTS:
             query = parse_qs(u.query, keep_blank_values=True, max_num_fields=50)
             if u.path == "/tweet-result" and query.get("id") == [pid]:
@@ -90,6 +97,9 @@ def query_plans(post, observed_urls=()):
     add(f"https://cdn.syndication.twimg.com/tweet-result?id={pid}", "prefix")
     for host in ("cdn.syndication.twimg.com", "syndication.twitter.com", "syndication.twimg.com"):
         add(f"https://{host}/tweets.json?ids={pid}", "prefix")
+    add(f"https://api.fxtwitter.com/{handle}/status/{pid}", "exact")
+    add(f"https://api.vxtwitter.com/{handle}/status/{pid}", "exact")
+    add(f"https://api.twitter.com/1.1/statuses/show.json?id={pid}", "prefix")
     add(f"https://nitter.net/{handle}/status/{pid}", "exact")
     return plans
 
@@ -199,7 +209,7 @@ def _normalize_media(value, depth=0):
 
 def _extract(raw, kind, post, target):
     pid, handle, urls = str(post["id"]), post["username"].lower(), []
-    if kind in {"syndication", "tweets_json"}:
+    if kind in {"syndication", "tweets_json", "statuses_show"}:
         try:
             data = _parse_json(raw)
         except (ValueError, RecursionError):
@@ -221,6 +231,32 @@ def _extract(raw, kind, post, target):
                     normalized[key] = _normalize_media(normalized[key])
             for item in _items(normalized, "syndication", pid, handle):
                 urls.extend(item.get("urls", []))
+    elif kind in {"fxtwitter", "vxtwitter"}:
+        try:
+            data = _parse_json(raw)
+        except (ValueError, RecursionError):
+            return [], "invalid_metadata"
+        if not isinstance(data, dict):
+            return [], "invalid_metadata"
+        if _restricted(data):
+            return [], "restricted"
+        if kind == "fxtwitter":
+            tweet = data.get("tweet") if isinstance(data.get("tweet"), dict) else {}
+            if _restricted(tweet):
+                return [], "restricted"
+            author = tweet.get("author") if isinstance(tweet.get("author"), dict) else {}
+            if str(tweet.get("id_str") or tweet.get("id") or "") == pid and author_matches(post, author):
+                normalized = _normalize_media(tweet)
+                for item in _items(normalized, "fxtwitter", pid, handle):
+                    urls.extend(item.get("urls", []))
+        else:
+            author = {"screen_name": data.get("user_screen_name")}
+            if str(data.get("tweetID") or "") == pid and author_matches(post, author):
+                entries = ([e for e in data.get("media_extended", []) if isinstance(e, dict)] if isinstance(data.get("media_extended"), list) else [])
+                entries += [{"url": u} for u in (data.get("mediaURLs") if isinstance(data.get("mediaURLs"), list) else []) if isinstance(u, str)]
+                tweet = {"media": {"all": _normalize_media(entries)}}
+                for item in _items(tweet, "vxtwitter", pid, handle):
+                    urls.extend(item.get("urls", []))
     else:
         if _html_restricted(raw):
             return [], "restricted"
@@ -234,7 +270,7 @@ def _extract(raw, kind, post, target):
 
 
 class ArchivedSources:
-    def __init__(self, read, check=lambda: None, log=lambda message: None, max_queries=8, max_captures=3, max_records=30):
+    def __init__(self, read, check=lambda: None, log=lambda message: None, max_queries=12, max_captures=3, max_records=30):
         self.read, self.check, self.log = read, check, log
         self.max_queries = max(1, min(int(max_queries), 12))
         self.max_captures = max(1, min(int(max_captures), 3))
@@ -334,5 +370,7 @@ class ArchivedSources:
                 entry.update(status="failed", error=type(error).__name__)
             finally:
                 self.log(f"历史公开嵌入：帖子 {pid} · {plan['kind']} · {entry['status']}。")
+            if any(item["kind"] == "video" for item in found.values()):
+                break
         report["status"] = "found" if found else "failed" if any(x["status"] == "failed" for x in report["queries"]) else "not_found"
         return list(found.values())

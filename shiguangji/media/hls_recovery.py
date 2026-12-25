@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from shiguangji import APP_ROOT
 from shiguangji.core.archive_support import now, replay
 from shiguangji.core.atomic_io import atomic_write_bytes, atomic_write_text, read_json, replace_file
@@ -181,47 +181,75 @@ class _SegmentCache:
             raise ArchiveError('视频分片读取中断，已保留完整分片供后续继续。', reason='network') from error
 
 
-def _select_playlist(collector, cache, urls, anchor):
+def _playlist_variants(urls):
+    """Expand .m3u8 URLs with non-CMAF and query-free fallbacks, preserving original order first."""
+    expanded = list(urls)
+    for url in urls:
+        u = urlsplit(url)
+        if not u.query:
+            continue
+        pairs = parse_qsl(u.query, keep_blank_values=True)
+        no_container = [(k, v) for k, v in pairs if k.lower() != 'container']
+        if len(no_container) != len(pairs):
+            expanded.append(urlunsplit((u.scheme, u.netloc, u.path, urlencode(no_container), '')))
+        expanded.append(urlunsplit((u.scheme, u.netloc, u.path, '', '')))
+    return list(dict.fromkeys(expanded))
+
+
+def _iter_playlists(collector, cache, urls, anchor):
     last = None
-    for url in urls[:3]:
+    yielded = 0
+    for url in _playlist_variants(urls)[:5]:
         try:
-            return url, '', parse_playlist(cache.fetch(url, 1024 ** 2, '')[0], url)
+            playlist = parse_playlist(cache.fetch(url, 1024 ** 2, '')[0], url)
+            yielded += 1
+            yield url, '', playlist
         except ArchiveError as error:
             last = error
-    exact_rows = []
+    seen_wb = set()
     for records in collector.client.cdx(anchor):
-        exact_rows = list(records[:3])
-        for row in exact_rows:
+        for row in list(records[:5]):
+            stamp = row.get('timestamp', '')
+            if not stamp or (stamp, anchor) in seen_wb:
+                continue
+            seen_wb.add((stamp, anchor))
             try:
-                return anchor, row['timestamp'], parse_playlist(cache.fetch(anchor, 1024 ** 2, row['timestamp'])[0], anchor)
+                playlist = parse_playlist(cache.fetch(anchor, 1024 ** 2, stamp)[0], anchor)
+                yielded += 1
+                yield anchor, stamp, playlist
             except ArchiveError as error:
                 last = error
         break
-    if not exact_rows:
-        kind, vid = asset(anchor)
+    kind, vid = asset(anchor)
+    try:
+        pages = collector.client.cdx(f'video.twimg.com/{kind}/{vid}/', 'prefix')
+    except (TypeError, ArchiveError):
+        pages = ()
+    candidates = []
+    for records in pages:
+        for row in records:
+            orig = row.get('original', '')
+            if '.m3u8' in urlsplit(orig).path:
+                target = orig if orig.startswith('https://') else 'https://' + orig.removeprefix('http://').lstrip('/')
+                try:
+                    if asset(target) == (kind, vid):
+                        candidates.append((row.get('timestamp', ''), target))
+                except ArchiveError:
+                    continue
+        if len(candidates) >= 12:
+            break
+    for stamp, target in sorted(candidates, reverse=True)[:6]:
+        if not stamp or (stamp, target) in seen_wb:
+            continue
+        seen_wb.add((stamp, target))
         try:
-            pages = collector.client.cdx(f'video.twimg.com/{kind}/{vid}/', 'prefix')
-        except TypeError:
-            pages = ()
-        candidates = []
-        for records in pages:
-            for row in records:
-                orig = row.get('original', '')
-                if '.m3u8' in urlsplit(orig).path:
-                    target = orig if orig.startswith('https://') else 'https://' + orig.removeprefix('http://').lstrip('/')
-                    try:
-                        if asset(target) == (kind, vid):
-                            candidates.append((row.get('timestamp', ''), target))
-                    except ArchiveError:
-                        continue
-            if len(candidates) >= 6:
-                break
-        for stamp, target in sorted(candidates, reverse=True)[:3]:
-            try:
-                return target, stamp, parse_playlist(cache.fetch(target, 1024 ** 2, stamp)[0], target)
-            except ArchiveError as error:
-                last = error
-    raise last or ArchiveError('没有可读取的 HLS 存档。')
+            playlist = parse_playlist(cache.fetch(target, 1024 ** 2, stamp)[0], target)
+            yielded += 1
+            yield target, stamp, playlist
+        except ArchiveError as error:
+            last = error
+    if not yielded:
+        raise last or ArchiveError('没有可读取的 HLS 存档。')
 
 
 def _write_tracks(collector, cache, url, stamp, playlist, cap):
@@ -298,9 +326,14 @@ def recover(collector, http, post, item, destination, max_bytes):
     anchor = urls[0]
     asset(anchor)
     cache = _SegmentCache(collector, http, anchor)
-    url, stamp, playlist = _select_playlist(collector, cache, urls, anchor)
-    total, sources, local_playlists, expected = _write_tracks(collector, cache, url, stamp, playlist, max_bytes or 512 * 1024 ** 2)
-    final, sha, duration = _merge_and_publish(collector, ffmpeg, ffprobe, local_playlists, expected, destination, total)
-    return {'file': final, 'sha256': sha, 'bytes': final.stat().st_size, 'validation_version': VALIDATION_VERSION,
-            'hls': {'playlist': url, 'scope': 'wayback' if stamp else 'current_public', 'segments': len(sources),
-                    'duration': duration, 'checked_at': now(), 'sources': sources, 'decoded': True}}
+    last_error = None
+    for url, stamp, playlist in _iter_playlists(collector, cache, urls, anchor):
+        try:
+            total, sources, local_playlists, expected = _write_tracks(collector, cache, url, stamp, playlist, max_bytes or 512 * 1024 ** 2)
+            final, sha, duration = _merge_and_publish(collector, ffmpeg, ffprobe, local_playlists, expected, destination, total)
+            return {'file': final, 'sha256': sha, 'bytes': final.stat().st_size, 'validation_version': VALIDATION_VERSION,
+                    'hls': {'playlist': url, 'scope': 'wayback' if stamp else 'current_public', 'segments': len(sources),
+                            'duration': duration, 'checked_at': now(), 'sources': sources, 'decoded': True}}
+        except ArchiveError as error:
+            last_error = error
+    raise last_error or ArchiveError('没有可读取的 HLS 存档。')

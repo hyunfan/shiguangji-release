@@ -68,6 +68,9 @@ class RetryPolicy:
     def allowed(self, url):
         return self.until(url) <= self.clock()
 
+    def host_allowed(self, host):
+        return self.data['hosts'].get(host, {}).get('until', 0) <= self.clock()
+
     def check(self, url):
         # Older checkpoints stored only hashes. Associate a record when its
         # URL is encountered, without persisting the full request URL.
@@ -89,7 +92,8 @@ class RetryPolicy:
         if not status or status in {429,500,502,503,504}:
             old = self.data['hosts'].get(host,{})
             failures = min(100, old.get('count',0)+1)
-            self.data['hosts'][host] = {'count':failures, 'until':current+max(900,min(86400,retry_after)) if failures>=3 else 0}
+            threshold = 5 if host == 'index.commoncrawl.org' else 3
+            self.data['hosts'][host] = {'count':failures, 'until':current+max(900,min(86400,retry_after)) if failures>=threshold else 0}
         else:
             self.data['hosts'].pop(host,None)
         self.save()

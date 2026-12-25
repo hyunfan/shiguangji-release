@@ -112,6 +112,15 @@ def owner_name(obj):
         return ''
 
 
+def _resolution_rank(entry):
+    try:
+        w = int(entry.get('config_width') or entry.get('width') or 0)
+        h = int(entry.get('config_height') or entry.get('height') or 0)
+        return w * h
+    except (TypeError, ValueError):
+        return 0
+
+
 def from_object(obj, handle):
     code = obj.get('shortcode') or obj.get('code') or shortcode(obj.get('url', '')) or (shortcode(obj['mainEntityOfPage']) if isinstance(obj.get('mainEntityOfPage'), str) else '')
     if not isinstance(code, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', code):
@@ -133,8 +142,10 @@ def from_object(obj, handle):
         images = child.get('image') or []
         urls.extend((img.get('url') if isinstance(img, dict) else img, 'image') for img in (images if isinstance(images, list) else [images]))
         for key, kind in (('display_resources', 'image'), ('video_versions', 'video')):
-            urls.extend((it.get('src') or it.get('url'), kind) for it in (child.get(key) or []) if isinstance(it, dict))
-        urls.extend((i.get('url'), 'image') for i in mapping(child.get('image_versions2')).get('candidates', []) if isinstance(i, dict))
+            ranked = sorted((it for it in (child.get(key) or []) if isinstance(it, dict)), key=_resolution_rank, reverse=True)
+            urls.extend((it.get('src') or it.get('url'), kind) for it in ranked)
+        ranked_cands = sorted((i for i in mapping(child.get('image_versions2')).get('candidates', []) if isinstance(i, dict)), key=_resolution_rank, reverse=True)
+        urls.extend((i.get('url'), 'image') for i in ranked_cands)
         for value, kind in urls:
             if isinstance(value, str) and (item := media_item(value, kind)):
                 if prior := next((m for m in p['media'] if m['key'] == item['key']), None):
@@ -184,7 +195,7 @@ def extract(source, page_url, timestamp, handle):
         p['text_source']='metadata'
         p['created_at']=iso_date(metas.get('article:published_time') or metas.get('datePublished'))
         p['date_source']='page' if p['created_at'] else 'unknown'
-        for k,kind in (('og:image','image'),('og:video','video'),('og:video:secure_url','video')):
+        for k,kind in (('og:image','image'),('og:image:secure_url','image'),('twitter:image','image'),('og:video','video'),('og:video:url','video'),('og:video:secure_url','video')):
             item=media_item(metas.get(k,''),kind)
             if item:p['media'].append(item)
         p['captures']=[{'timestamp':timestamp,'url':page_url,'archive_url':f'https://web.archive.org/web/{timestamp}/{page_url}'}]

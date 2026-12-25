@@ -12,7 +12,7 @@ DATA = ROOT / "collections"
 CDX = "https://web.archive.org/cdx/search/cdx"
 HOSTS = ("twitter.com", "mobile.twitter.com", "m.twitter.com", "x.com", "mobile.x.com", "m.x.com")
 MISSING_CACHE_SECONDS = 24 * 60 * 60
-PARSER_CACHE_VERSION = 5
+PARSER_CACHE_VERSION = 6
 INDEX_POLICY_VERSION = "2-resource-records"
 CDX_SUCCESS_FILTER = "statuscode:(200|-)"
 

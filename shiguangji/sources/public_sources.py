@@ -226,7 +226,8 @@ def discover(post, fetch, check, log, enable_mirrors=False, recover_text=False):
             report.update(status="found" if own else "no_media", media=len(own))
             if recover_text and post.get('text'):
                 report['text_recovered'] = True
-                break
+                if own or not any(tok in post['text'] for tok in ('t.co/', 'pic.twitter.com/')):
+                    break
         except Exception as exc:
             if type(exc).__name__ in {"Cancelled", "CancelledError"}:
                 raise

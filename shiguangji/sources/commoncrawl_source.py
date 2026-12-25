@@ -117,8 +117,11 @@ def _scope(item, post):
     if item.get("reference_only"):
         prefix = _reference_prefix(item, post)
         return (prefix, "prefix" if prefix.endswith("/") else "exact") if prefix else ("", "")
-    if item.get("kind") not in {"image", "video"} or not any(p.get("key") == item.get("key") for p in post.get("media", [])):
+    if item.get("kind") not in {"image", "video", "hls"} or not any(p.get("key") == item.get("key") for p in post.get("media", [])):
         return "", ""
+    if item["kind"] == "hls":
+        prefix = video_prefix(item.get("key", ""))
+        return (prefix, "prefix") if prefix else ("", "")
     for url in item.get("urls", []):
         normalized = media_item(url)
         if not normalized or normalized["key"] != item.get("key"):
@@ -134,11 +137,12 @@ def _scope(item, post):
 
 def _matches(url, item, prefix):
     candidate = media_item(url)
-    if not candidate or candidate["kind"] != item.get("kind"):
+    expected_kind = "video" if item.get("kind") == "hls" else item.get("kind")
+    if not candidate or candidate["kind"] != expected_kind:
         return False
-    if item.get("kind") == "video":
+    if expected_kind == "video":
         return candidate["key"].startswith(prefix) if prefix.endswith("/") else candidate["key"] == prefix
-    if item.get("kind") == "image" and prefix.startswith("pbs.twimg.com/"):
+    if expected_kind == "image" and prefix.startswith("pbs.twimg.com/"):
         return image_stem(candidate["key"]) == prefix
     return candidate["key"] == item.get("key")
 
@@ -172,7 +176,8 @@ def _warc_payload(raw, row, item, prefix, max_bytes):
         payload = _inflate(payload, cap, "deflate" if encoding == "deflate" else "gzip")
     elif encoding != "identity":
         raise CommonCrawlError("Common Crawl HTTP 内容编码不受支持。")
-    if len(payload) > cap or not _media_valid(payload, item.get("kind")):
+    expected_kind = "video" if item.get("kind") == "hls" else item.get("kind")
+    if len(payload) > cap or not _media_valid(payload, expected_kind):
         raise CommonCrawlError("Common Crawl 内容不是可验证的完整媒体文件。")
     return payload
 

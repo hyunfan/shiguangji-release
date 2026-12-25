@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.32.0 · 2026-12-26
+
+- 快照解析与全量媒体发现增强：`extractor.py` 新增验证容器内的 CSS `background-image:url(...)` 提取（补齐旧版时间线 `PlayableMedia-player` 视频封面与网页背景图，仍严格排除引用帖与头像/横幅）、`card`/`unified_card` 自有媒体与视频变体提取、`twitter:image0..3` / `og:image:url` / `og:image:secure_url` 多图元数据提取，以及 API v2 `entities.urls[*].media_key` 补充；`instagram_extract.py` 改为按最高分辨率降序排列候选图/视频并补齐扩展 meta；升级 `PARSER_CACHE_VERSION = 6`，续传时自动重解析本地快照零网络发掘新增媒体。
+- 本地缓存自愈与视频发现扩容：`repair_cache()` 自动执行同帖已存视频变体/HLS 本地复用（零网络消解已有 MP4 的重复未存项），并将旧版遗留的 `unsupported_hls` 自动激活为 `hls_pending` 重新进入恢复流程；`discover_video_files()` 放开仅含封面和 `.m3u8` 的帖子检索 Wayback MP4；`linked_pages()` 扩展至 `mobile.twitter.com` / `mobile.x.com`；Wayback 索引下载窗口扩大至 12 个候选并按 `orig > large > plain > medium > small` 优先尝试高清原图。
+- HLS 与多源历史归档恢复大幅增强：`RecoveryEngine` 将 HLS 纳入本地原始快照链接扫描，在 `.m3u8` 合并失败后不再提前放弃，而是基于明确视频 ID 自动进入 `archived_config`、`archived_metadata`、Wayback MP4 前缀与 Common Crawl MP4 前缀全链路兜底；修复 HLS 遇网络/冷却错误时被误缓存为 `unresolved` 24 小时的问题；`hls_recovery.py` 支持自动剥离 `container=cmaf` / 查询参数重试，并在直播主列表下子分片缺失时顺次无缝回退到 Wayback 存档。
+- Wayback 历史嵌入源扩展与 403 / 冷却抗抖动：`archived_sources.py` 新增 Wayback 历史 `api.fxtwitter.com`、`api.vxtwitter.com` 与 `api.twitter.com/1.1/statuses/show.json` 归档解析（仍严格在 `web.archive.org` 内执行并核验作者/帖子归属）；`public_sources.py` 在正文补取仅拿到含附件链接（`t.co`/`pic.twitter.com`）的纯正文时继续查镜像补全媒体；`live_cdn` 对 `pbs.twimg.com` 连续两次 `HTTP 403` 的同图干立即剪枝（减少 80%+ 封禁账号无效请求）并为 `video.twimg.com` 增加去 `?tag=...` 回退；消除 `archive_http` / `source_http` 单链接内部重试连环计入主机冷却的问题，为 `index.commoncrawl.org` 配置 3 次重试与 5 次冷却阈值；`pages()` / `download_media()`（含 Instagram）与多源深度恢复遇 Wayback 主机冷却时安全止损不污染未处理条目、不推进游标，并继续执行非 Wayback 来源补全。
+
 ## 1.31.1 · 2026-12-24
 
 - 启动端口自动回退修复：修复 `launcher.py` 在上次记录端口（例如 `8766`）被其他程序或系统端口排除占用（`WinError 10013`）时未自动回退导致桌面快捷方式启动失败的问题。现在当确认是端口绑定冲突时，会自动在 `8765`–`8770` 范围内顺次尝试空闲端口并更新 `active-port.json`；显式指定 `--port`、启动超时或非端口冲突错误仍保持原样不误回退。

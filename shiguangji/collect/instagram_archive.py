@@ -10,7 +10,7 @@ from shiguangji.media.media_files import media_destination, saved_file_valid
 from shiguangji.platforms.instagram_extract import extract, media_item, shortcode
 from shiguangji.platforms.platform_accounts import IG_HOSTS, account_info
 from shiguangji.sources.archive_http import Client
-from shiguangji.sources.retry_policy import RetryPolicy
+from shiguangji.sources.retry_policy import DeferredRequest, RetryPolicy
 from shiguangji.storage import compressed_files as raw_files
 from shiguangji.storage.cloud_offload import cloud_offloaded_valid
 from shiguangji.storage.collection_export import export_collection
@@ -142,6 +142,11 @@ class InstagramCollector:
                         self.add_link(link)
                     self.store.db.execute("UPDATE captures SET status='done',error=? WHERE timestamp=? AND original=?", (page_error, row['timestamp'], row['original']))
                 self.processed += 1
+            except DeferredRequest as e:
+                if not self.retry_policy.host_allowed('web.archive.org'):
+                    self.log(f'Instagram：Wayback 进入临时冷却，保留剩余快照待后续读取：{e}')
+                    break
+                continue
             except (ArchiveError, ValueError, RecursionError) as e:
                 self.issue('Instagram 快照读取失败', row['original'], e)
                 with self.store.db:
@@ -174,6 +179,9 @@ class InstagramCollector:
                             continue
                     except ValueError:
                         pass
+                if not self.retry_policy.host_allowed('web.archive.org'):
+                    self.log('Instagram：Wayback 处于冷却期，保留下载游标待稍后继续。')
+                    return
                 self.budget.before_work()
                 with self.store.db:
                     self.store.db.execute("INSERT OR REPLACE INTO settings VALUES('instagram_media_cursor',?)", (p['id'],))
@@ -200,7 +208,7 @@ class InstagramCollector:
                     failures.append(failure_kind(e))
                 candidates.extend(replay(cap['timestamp'], url) for url in m['urls'][:2] for cap in p['captures'][:2])
                 try:
-                    for url in list(dict.fromkeys(candidates))[:8]:
+                    for url in list(dict.fromkeys(candidates))[:12]:
                         try:
                             result = self.client.download(url, media_destination(self.folder, p, m), int(self.options.get('max_media_mb', 512)) * 1024 * 1024)
                             m.update(status='saved', path=result['file'].relative_to(self.folder).as_posix(), bytes=result['bytes'],
@@ -274,6 +282,9 @@ class InstagramCollector:
                         break
                     row = self.store.db.execute("SELECT * FROM instagram_queries WHERE status='pending' ORDER BY CASE kind WHEN 'profile' THEN 0 ELSE 1 END,url LIMIT 1").fetchone()
                     if row is None:
+                        break
+                    if not self.retry_policy.host_allowed('web.archive.org'):
+                        self.log('Instagram：Wayback 处于冷却期，暂缓继续检索索引。')
                         break
                     self.budget.before_work()
                     self.query(row)

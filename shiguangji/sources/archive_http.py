@@ -58,10 +58,10 @@ class Client(CancellableClient):
                 return self.wrap_tracked(response, url)
             except (HTTPError, URLError, TimeoutError, OSError, HTTPException) as e:
                 is_http = isinstance(e, HTTPError)
-                if self.retry_policy:
-                    self.retry_policy.failure(url, e.code if is_http else 0, self.retry_after_header(e))
                 retry = not is_http or e.code in {429, 500, 502, 503, 504}
                 if not retry or attempt + 1 == self.attempts:
+                    if self.retry_policy:
+                        self.retry_policy.failure(url, e.code if is_http else 0, self.retry_after_header(e))
                     if is_http:
                         e.close()
                     raise ArchiveError(f"Internet Archive 请求失败：{e}") from e

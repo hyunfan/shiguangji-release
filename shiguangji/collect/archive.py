@@ -20,7 +20,7 @@ from shiguangji.platforms.account_identity import Catalog, revision, search_hand
 from shiguangji.platforms.extractor import belongs, blank_post, extract, image_stem, media_item, merge_post, post_id
 from shiguangji.sources.archive_http import Client, corrupt_page, media_search_prefix, video_search_prefix
 from shiguangji.sources.archive_http import archive_only, decode_page, parse_cdx, validate_replay_target  # noqa: F401
-from shiguangji.sources.retry_policy import RetryPolicy
+from shiguangji.sources.retry_policy import DeferredRequest, RetryPolicy
 from shiguangji.storage import compressed_files as raw_files
 from shiguangji.storage.cloud_offload import cloud_offloaded_valid
 from shiguangji.storage.collection_export import export_collection
@@ -269,11 +269,20 @@ class Collector:
                 self.log(f"重新检查本地快照 {number}/{len(rows)}，已用新版解析器处理 {reparsed} 份。")
                 self.checkpoint('running')
         self.store.db.commit()
+        reused_siblings = upgraded_hls = 0
         for p in self.store.posts():
             updated = False
             for m in p["media"]:
                 if m.get("checked_at") and "checked_context" not in m:
                     m["checked_context"], updated = media_context(p, m), True
+                if m["kind"] == "hls" and m.get("status") != "saved" and m.get("error_kind") == "unsupported_hls":
+                    m.update(error_kind="hls_pending", error="发现 HLS 播放列表，多源恢复阶段将检查并合并完整分片。")
+                    if "recovery_checks" in m:
+                        m["recovery_checks"] = [c for c in m["recovery_checks"] if not (c.get("source") == "hls" and c.get("status") == "unsupported")]
+                    m.pop("recovery_checked_at", None)
+                    m.pop("recovery_context", None)
+                    upgraded_hls += 1
+                    updated = True
                 if m.get("reference_only"):
                     continue
                 variants = list(m["urls"])
@@ -284,11 +293,16 @@ class Collector:
                             m["key"], updated = normalized["key"], True
                 if m["urls"] != (deduped := list(dict.fromkeys(variants))):
                     m["urls"], updated = deduped, True
+            for m in p["media"]:
+                if self._reuse_saved_sibling_video(p, m):
+                    reused_siblings += 1
+                    updated = True
             if updated:
                 self.store.save_post(p)
         self.setting("parsed_identity", parsed_revision)
-        self.run_info.update(cache_reparsed=reparsed, cache_reused=reused)
-        self.log(f"缓存检查完成：重解析 {reparsed} 份，复用 {reused} 份；{damaged} 份损坏快照需要重新读取。")
+        self.run_info.update(cache_reparsed=reparsed, cache_reused=reused, reused_siblings=reused_siblings, upgraded_hls=upgraded_hls)
+        extra = (f"；复用同视频已存文件 {reused_siblings} 项" if reused_siblings else "") + (f"；激活旧版 HLS 待恢复 {upgraded_hls} 项" if upgraded_hls else "")
+        self.log(f"缓存检查完成：重解析 {reparsed} 份，复用 {reused} 份；{damaged} 份损坏快照需要重新读取{extra}。")
 
     def _record_cdx_records(self, records, handle, handles, index_url=None, next_key=""):
         self.neighbor_handles.update(c for r in records if (c := neighboring_handle(r.get('original'), handle)))
@@ -394,6 +408,11 @@ class Collector:
                 self.store.db.execute("INSERT OR REPLACE INTO raw_checks VALUES(?,?,?,?)", (raw_name, stat.st_size, stat.st_mtime_ns, PARSER_CACHE_VERSION))
                 self.store.db.execute("UPDATE captures SET status='done',error='' WHERE timestamp=? AND original=?", (r["timestamp"], r["original"]))
                 parsed += 1
+            except DeferredRequest as e:
+                if not self.retry_policy.host_allowed("web.archive.org"):
+                    self.log(f"Wayback 进入临时冷却，保留剩余 {len(rows) - number + 1} 份快照待后续读取：{e}")
+                    break
+                continue
             except (ArchiveError, ValueError, RecursionError) as e:
                 self.issue("快照读取失败", r["original"], e)
                 self.store.db.execute("UPDATE captures SET status='failed',error=? WHERE timestamp=? AND original=?", (str(e), r["timestamp"], r["original"]))
@@ -406,16 +425,30 @@ class Collector:
 
     def linked_pages(self):
         known = {post_id(r[0]) for r in self.store.db.execute("SELECT original FROM captures")}
+        handles = search_handles(self.identity)
         for p in self.store.posts():
             if p["id"] in known or p["content_status"] != "link_only":
                 continue
+            if not self.retry_policy.host_allowed("web.archive.org"):
+                self.log("Wayback 处于冷却期，暂缓补充帖子快照检索。")
+                break
             self.client.check()
-            for host in ("twitter.com", "x.com"):
-                try:
-                    for records in self.client.cdx(f"{host}/{p['username']}/status/{p['id']}"):
-                        self.store.add_captures(records, handles=search_handles(self.identity))
-                except ArchiveError as e:
-                    self.issue("帖子链接检索失败", p["url"], e)
+            post_handles = list(dict.fromkeys(h for h in (p["username"], self.handle) if h))
+            found_any = False
+            for h in post_handles:
+                for host in ("twitter.com", "x.com", "mobile.twitter.com", "mobile.x.com"):
+                    try:
+                        for records in self.client.cdx(f"{host}/{h}/status/{p['id']}"):
+                            if records:
+                                found_any = True
+                            self.store.add_captures(records, handles=handles)
+                    except DeferredRequest:
+                        if not self.retry_policy.host_allowed("web.archive.org"):
+                            return
+                    except ArchiveError as e:
+                        self.issue("帖子链接检索失败", p["url"], e)
+                if found_any:
+                    break
 
     def download_media(self):
         max_bytes, posts = int(self.options.get("max_media_mb", 512)) * 1024 * 1024, self.ordered_posts('media')
@@ -428,6 +461,9 @@ class Collector:
         failed_cache, cdx_cache = {}, {}
         for number, p in enumerate(pending_posts, 1):
             self.client.check()
+            if not self.retry_policy.host_allowed("web.archive.org"):
+                self.log(f"Wayback 处于临时冷却，暂不推进媒体游标，保留剩余 {len(pending_posts) - number + 1} 条帖子并交由多源恢复继续处理。")
+                break
             self.visit_post('media', p)
             self.progress(completed=number - 1, total=len(pending_posts))
             self.log(f"补全媒体 · {number}/{len(pending_posts)} 条含未恢复媒体的帖子")
@@ -447,6 +483,8 @@ class Collector:
                     m.update(status="link_only", error="发现 HLS 播放列表，多源恢复阶段将检查并合并完整分片。",
                              error_kind="hls_pending", checked_at=now(), archive_url=replay(ts, m["urls"][0], raw=False))
                     continue
+                if not self.retry_policy.host_allowed("web.archive.org"):
+                    break
                 self.download_media_item(p, m, saved, failed_cache, max_bytes, cdx_cache)
                 self.store.save_post(p)
             self.store.save_post(p)
@@ -472,8 +510,19 @@ class Collector:
 
     @staticmethod
     def _variant_rank(record):
-        size = re.search(r"/(\d{2,5})x(\d{2,5})/", record.get("original", ""))
+        url = record.get("original", "")
+        size = re.search(r"/(\d{2,5})x(\d{2,5})/", url)
         return (int(size[1]) * int(size[2]) if size else 0, record.get("timestamp", ""))
+
+    @staticmethod
+    def _image_variant_rank(record):
+        url = record.get("original", "").lower()
+        tier = (4 if (":orig" in url or "name=orig" in url)
+                else 3 if (":large" in url or "name=large" in url)
+                else 1 if (":medium" in url or "name=medium" in url)
+                else 0 if any(s in url for s in (":small", "name=small", ":thumb", "name=thumb", "name=360x360", "name=240x240"))
+                else 2)
+        return (tier, record.get("timestamp", ""))
 
     def download_media_item(self, p, m, saved, failed_cache, max_bytes, cdx_cache=None):
         timestamps = sorted({c["timestamp"] for c in p["captures"]}, reverse=True)
@@ -502,8 +551,9 @@ class Collector:
                         cdx_cache[prefix] = rows
                 if matched := [r for r in rows if self._same_asset(m, media_item(r["original"]))]:
                     indexed = True
-                    ordered = sorted(matched, key=self._variant_rank, reverse=True) if m.get("kind") == "video" else list(reversed(matched))
-                    for r in ordered[:6]:
+                    rank = self._variant_rank if m.get("kind") == "video" else self._image_variant_rank
+                    ordered = sorted(matched, key=rank, reverse=True)
+                    for r in ordered[:12]:
                         if attempt(replay(r["timestamp"], r["original"])):
                             return True, indexed
             except ArchiveError as e:
@@ -542,7 +592,7 @@ class Collector:
                     prefixes.add(f"video.twimg.com/tweet_video/{match[1]}.mp4")
         for prefix in prefixes:
             if (any(m['kind'] == 'video' and m['key'].startswith(prefix) and self.media_saved(m) for m in p['media'])
-                    or any(not m.get("reference_only") and m["kind"] in {"video", "hls"} and m["key"].startswith(prefix) for m in p["media"])
+                    or any(not m.get("reference_only") and m["kind"] == "video" and m["key"].startswith(prefix) for m in p["media"])
                     or any(m.get("reference_only") and m["key"] == prefix and self.cached(p, m) for m in p["media"])):
                 continue
             found, reason, error_kind = [], "页面留有视频封面，但未检索到对应的 MP4 存档。", "not_indexed"

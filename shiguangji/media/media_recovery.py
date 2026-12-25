@@ -79,7 +79,7 @@ def related(item, candidate):
         return candidate['kind'] == 'video' and (candidate['key'].startswith(item['key']) if item['key'].endswith('/') else candidate['key'] == item['key'])
     if item['key'] == candidate['key']:
         return True
-    if item['kind'] == candidate['kind'] == 'video' and (ident := video_identity(item)):
+    if item['kind'] in {'video', 'hls'} and candidate['kind'] == 'video' and (ident := video_identity(item)):
         return ident == video_identity(candidate)
     if item['kind'] == candidate['kind'] == 'image':
         return image_stem(item['key']) == image_stem(candidate['key'])
@@ -113,7 +113,7 @@ class RecoveryEngine:
         self.cc = common_crawl
         self.max_bytes = int(collector.options.get('max_media_mb', 512)) * 1024 * 1024
         self.stats = {'recovered': 0, 'cached': 0, 'checked': 0, 'requests': 0}
-        self.policy = json.dumps([3, bool(collector.options.get('common_crawl', True)),
+        self.policy = json.dumps([4, bool(collector.options.get('common_crawl', True)),
                                   bool(collector.options.get('public_mirrors', True)), collector.options.get('cc_indexes', 6)])
         self.local_candidates, self.player_entries, self.video_entry_cache = {}, {}, {}
         self.archived_meta_cache, self.wayback_media_cache, self.hls_candidates = {}, {}, {}
@@ -145,7 +145,7 @@ class RecoveryEngine:
         if self.c.options.get('force_recheck'):
             return False
         for report in m.get('recovery_checks', []):
-            if report.get('source') == source and report.get('status') == 'not_found' and report.get('context') == context:
+            if report.get('source') == source and report.get('status') in {'not_found', 'access_denied'} and report.get('context') == context:
                 try:
                     if 0 <= age_seconds(report['checked_at']) < 86400:
                         return True
@@ -157,10 +157,12 @@ class RecoveryEngine:
         return media_destination(self.c.folder, p, m)
 
     def saved(self, p, m, result, source, origin, evidence='', captured_at=''):
-        if (m['kind'] == 'video') != (result['file'].suffix.lower() in {'.mp4', '.webm'}):
+        expect_video = m['kind'] in {'video', 'hls'}
+        if expect_video != (result['file'].suffix.lower() in {'.mp4', '.webm'}):
             raise ArchiveError('恢复文件类型与目标不匹配。')
         old_reason = m.get('error', '')
-        m.update(status='saved', path=result['file'].relative_to(self.c.folder).as_posix(), bytes=result['bytes'],
+        m.update(kind='video' if expect_video else m['kind'],
+                 status='saved', path=result['file'].relative_to(self.c.folder).as_posix(), bytes=result['bytes'],
                  sha256=result['sha256'], error='', error_kind='', source=source, source_url=origin,
                  source_evidence=evidence, recovered_at=now(), source_captured_at=captured_at,
                  urls=list(dict.fromkeys([origin] + m.get('urls', []))))
@@ -189,6 +191,10 @@ class RecoveryEngine:
             url = 'https://' + url[7:] if url.startswith('http://') else url
             if (candidate := media_item(url)) and related(m, candidate) and candidate['kind'] != 'hls':
                 unique.setdefault(url, evidence)
+                if candidate['kind'] == 'video' and '?' in url:
+                    stripped = url.split('?', 1)[0]
+                    if (plain := media_item(stripped)) and related(m, plain):
+                        unique.setdefault(stripped, evidence)
         if not unique:
             return False
         attempted = {} if attempted is None else attempted
@@ -199,12 +205,12 @@ class RecoveryEngine:
             return False
         if all(url in attempted for url in unique):
             return False
-        dead_fmt_checks = {}
+        dead_fmt_checks, forbidden_stem_checks = {}, {}
         for url, evidence in unique.items():
             if url in attempted:
                 continue
             stem, fmt = _image_stem_and_fmt(url)
-            if stem and fmt and dead_fmt_checks.get((stem, fmt), 0) >= 2:
+            if stem and (forbidden_stem_checks.get(stem, 0) >= 2 or (fmt and dead_fmt_checks.get((stem, fmt), 0) >= 2)):
                 attempted[url] = attempted.get(url)
                 continue
             try:
@@ -213,22 +219,27 @@ class RecoveryEngine:
                 return True
             except ArchiveError as error:
                 attempted[url] = error
-                if stem and fmt and getattr(error, 'status', 0) in {404, 410}:
+                code = getattr(error, 'status', 0)
+                if stem and code == 403:
+                    forbidden_stem_checks[stem] = forbidden_stem_checks.get(stem, 0) + 1
+                if stem and fmt and code in {403, 404, 410}:
                     dead_fmt_checks[(stem, fmt)] = dead_fmt_checks.get((stem, fmt), 0) + 1
                 if '连续连接失败' in str(error) or '请求上限' in str(error):
                     break
         errors = [attempted[url] for url in unique if attempted.get(url) is not None]
         checked = len(errors)
-        retryable = (not errors and checked < len(unique)) or any(getattr(e, 'status', 0) not in {404, 410} for e in errors)
-        self.record(m, 'live_cdn', 'failed' if retryable else 'not_found', errors[-1] if errors else '', variants_checked=checked, context=context)
+        retryable = (not errors and checked < len(unique)) or any(getattr(e, 'status', 0) not in {403, 404, 410} for e in errors)
+        denied = not retryable and any(getattr(e, 'status', 0) == 403 for e in errors)
+        self.record(m, 'live_cdn', 'failed' if retryable else 'access_denied' if denied else 'not_found',
+                    errors[-1] if errors else '', variants_checked=checked, context=context)
         return False
 
     def cached_links(self, posts):
-        prefixes = {m['key']: video_identity(m) or m['key'] for p in posts for m in p['media'] if m['kind'] == 'video' and m['status'] != 'saved'}
+        prefixes = {m['key']: video_identity(m) or m['key'] for p in posts for m in p['media'] if m['kind'] in {'video', 'hls'} and m['status'] != 'saved'}
         raw_folder = self.c.folder / 'raw'
         if not prefixes or not raw_folder.is_dir():
             return
-        pending_ids = {p['id'] for p in posts if any(m['kind'] == 'video' and m['status'] != 'saved' for m in p['media'])}
+        pending_ids = {p['id'] for p in posts if any(m['kind'] in {'video', 'hls'} and m['status'] != 'saved' for m in p['media'])}
         db, cache = getattr(self.c.store, 'db', None), {}
         if db is not None:
             try:
@@ -294,8 +305,15 @@ class RecoveryEngine:
                             if (pair := (url, 'local-cache:' + logical.name)) not in vals:
                                 vals.append(pair)
 
+    def _wayback_allowed(self):
+        policy = getattr(self.c, 'retry_policy', None)
+        return not policy or not hasattr(policy, 'host_allowed') or policy.host_allowed('web.archive.org')
+
     def archived_config(self, p, m):
-        if m['kind'] != 'video' or p.get('content_reason') == 'restricted':
+        if m['kind'] not in {'video', 'hls'} or p.get('content_reason') == 'restricted':
+            return []
+        if not self._wayback_allowed():
+            m['recovery_error_kind'] = 'network'
             return []
         context = media_context(p, m) + json.dumps(self.player_entries.get(p['id'], []))
         if self.source_cached(m, 'wayback_video_config', context):
@@ -368,7 +386,10 @@ class RecoveryEngine:
         return result
 
     def archived_metadata(self, p, m):
-        if p.get('content_reason') == 'restricted' or m['kind'] != 'video':
+        if p.get('content_reason') == 'restricted' or m['kind'] not in {'video', 'hls'}:
+            return []
+        if not self._wayback_allowed():
+            m['recovery_error_kind'] = 'network'
             return []
         observed = [url for url, _ in self.player_entries.get(p['id'], [])]
         context = media_context(p, m) + json.dumps(sorted(observed)) + ':metadata-v1'
@@ -398,7 +419,7 @@ class RecoveryEngine:
                 return False
             data = result['data']
             extension = media_extension(data[:8192])
-            if not extension or (m['kind'] == 'video') != (extension in {'mp4', 'webm'}):
+            if not extension or (m['kind'] in {'video', 'hls'}) != (extension in {'mp4', 'webm'}):
                 raise ArchiveError('备用存档没有返回匹配的完整媒体。')
             digest = hashlib.sha256(data).hexdigest()
             dest = self.destination(p, m)
@@ -414,9 +435,26 @@ class RecoveryEngine:
             self.record(m, 'common_crawl', 'failed', error, scope=getattr(self.cc, 'last_scope', []))
             return False
 
+    @staticmethod
+    def _archive_rank(kind, row):
+        url = row.get('original', '')
+        if kind in {'video', 'hls'}:
+            size = re.search(r'/(\d{2,5})x(\d{2,5})/', url)
+            return (int(size[1]) * int(size[2]) if size else 0, row.get('timestamp', ''))
+        low = url.lower()
+        tier = (4 if (':orig' in low or 'name=orig' in low)
+                else 3 if (':large' in low or 'name=large' in low)
+                else 1 if (':medium' in low or 'name=medium' in low)
+                else 0 if any(s in low for s in (':small', 'name=small', ':thumb', 'name=thumb'))
+                else 2)
+        return (tier, row.get('timestamp', ''))
+
     def archive_media(self, p, m):
         context = media_context(p, m)
         if self.source_cached(m, 'wayback', context):
+            return False
+        if not self._wayback_allowed():
+            m['recovery_error_kind'] = 'network'
             return False
         try:
             query = video_identity(m) or (m['key'] if m.get('reference_only') else media_search_prefix(m))
@@ -424,17 +462,17 @@ class RecoveryEngine:
                 rows = []
                 for page in self.c.client.cdx(query, 'prefix'):
                     rows.extend(page)
-                    if len(rows) >= 60:
+                    if len(rows) >= 120:
                         break
                 self.wayback_media_cache[query] = rows
             found = []
             for row in rows:
                 if (candidate := media_item(row['original'])) and related(m, candidate) and candidate['kind'] != 'hls':
                     found.append(row)
-                    if len(found) >= 6:
+                    if len(found) >= 24:
                         break
             download_errors = []
-            for row in sorted(found, key=lambda r: r['timestamp'], reverse=True)[:6]:
+            for row in sorted(found, key=lambda r: self._archive_rank(m['kind'], r), reverse=True)[:10]:
                 self.http.check()
                 try:
                     result = self.c.client.download(replay(row['timestamp'], row['original']), self.destination(p, m), self.max_bytes)
@@ -460,10 +498,17 @@ class RecoveryEngine:
         self.c.run_info['multi_source'] = dict(self.stats)
         self.c.checkpoint('running')
 
-    def hls(self, p, m):
+    def hls(self, p, m, attempted=None):
         from shiguangji.media.hls_recovery import recover
         if self._reuse_sibling_video(p, m):
-            return
+            return True
+        def _try_direct(target, cands):
+            return self.direct(p, target, cands) if attempted is None else self.direct(p, target, cands, attempted)
+        if local := self.local_candidates.get(m['key'], []):
+            target = {**m, 'kind': 'video'}
+            if _try_direct(target, local):
+                m.update(target)
+                return True
         identity, conflict = asset_video_identity(m)
         if identity and not conflict and p.get('content_reason') != 'restricted':
             if p['id'] not in self.hls_candidates:
@@ -473,17 +518,20 @@ class RecoveryEngine:
                           if item['kind'] == 'video' and asset_video_identity(item) == (identity, False) for u in item['urls']]
             if candidates:
                 target = {**m, 'kind': 'video'}
-                if self.direct(p, target, candidates):
+                if _try_direct(target, candidates):
                     m.update(target)
-                    return
+                    return True
         try:
             result = recover(self.c, self.http, p, m, self.destination(p, m), self.max_bytes)
             m.update(kind='video', hls_recovery=result['hls'])
             self.saved(p, m, result, 'hls_wayback' if result['hls']['scope'] == 'wayback' else 'hls_live', result['hls']['playlist'], p['url'])
+            return True
         except (ArchiveError, ValueError, OSError) as error:
             reason = getattr(error, 'reason', '') or failure_kind(error)
+            is_network = reason in {'network', 'retry_cooldown'} or failure_kind(error) == 'network'
             m.update(status='link_only', error=str(error), error_kind=reason)
-            self.record(m, 'hls', 'failed' if reason == 'network' else 'unresolved', str(error))
+            self.record(m, 'hls', 'failed' if is_network else 'unresolved', str(error))
+            return False
 
     def _record_public_reports(self, m, current_reports):
         primary_definitive = current_reports.get('syndication', {}).get('status') in {'not_found', 'no_media', 'found', 'restricted'}
@@ -541,8 +589,12 @@ class RecoveryEngine:
                 finished = False
                 try:
                     if m['kind'] == 'hls':
-                        self.hls(p, m)
-                        finished = True
+                        if self.hls(p, m, attempted[id(m)]):
+                            finished = True
+                        elif video_identity(m):
+                            unresolved.append(m)
+                        else:
+                            finished = True
                         continue
                     candidates = [(u, p['url']) for u in image_variants(m) if not m.get('reference_only') or ((it := media_item(u)) and related(m, it))]
                     if m.get('recovered_video_url'):
@@ -603,8 +655,9 @@ class RecoveryEngine:
                     elif vid_ident:
                         cc_check = next((x for x in reversed(m.get('recovery_checks', [])) if x.get('source') == 'common_crawl'), {})
                         cc_tried[vid_ident] = (cc_check.get('status', 'not_found'), cc_check.get('error', ''), cc_check.get('scope', []))
-                    m.update(error='多源检查后仍未恢复；展开来源记录查看各来源结果。',
-                             error_kind='network' if m.get('recovery_error_kind') == 'network' else 'unresolved_sources')
+                    if m['kind'] != 'hls':
+                        m.update(error='多源检查后仍未恢复；展开来源记录查看各来源结果。',
+                                 error_kind='network' if m.get('recovery_error_kind') == 'network' else 'unresolved_sources')
                     finished = True
                 finally:
                     self.checkpoint_media(p, m, finished)
