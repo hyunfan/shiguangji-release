@@ -17,7 +17,7 @@ from shiguangji.web.files import STATIC_FILES, collection_file
 
 CAPABILITIES = ["reliability", "repair", "force_recheck", "restart_recovery", "multi_source", "post_discovery",
                 "bounded_batches", "auto_batches", "delete_collection", "prevent_sleep", "account_identity", "task_history"]
-LATER_CAPABILITIES = ['auto_alias_search', 'task_status', 'task_queue', 'instagram', 'post_pagination']
+LATER_CAPABILITIES = ['auto_alias_search', 'task_status', 'task_queue', 'instagram', 'post_pagination', 'new_files_viewer']
 
 
 def query(h):

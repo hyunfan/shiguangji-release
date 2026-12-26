@@ -28,6 +28,7 @@ class BatchRunner:
         # Existing media must get a download turn immediately. Otherwise a resumed
         # account can spend its entire first batch reading old snapshots again.
         media_first = options.get('mode') != 'discover' and initial.get('media', 0) > initial.get('saved', 0)
+        session_new_files = {}
         status = 'paused'
         while True:
             if self.stop.is_set():
@@ -47,6 +48,12 @@ class BatchRunner:
                 automatic.update(current_batch=session.batches + 1,
                                  new_files=session.new_files + batch_counts.get('new_files', 0),
                                  reused_files=session.reused_files + batch_counts.get('reused_files', 0))
+                if 'new_files_list' in updates:
+                    for item in reversed(updates['new_files_list'] or ()):
+                        if isinstance(item, dict) and item.get('path'):
+                            session_new_files[item['path']] = item
+                    updates['new_files_list'] = list(reversed(list(session_new_files.values())))[:500]
+                    updates['new_files_total'] = max(len(session_new_files), automatic['new_files'])
                 report(**updates, automatic=automatic)
             self.progress(stage='repair', batch={}, completed=0, total=0, batch_started_at=now(),
                      automatic={**session.snapshot(), 'current_batch': session.batches + 1},

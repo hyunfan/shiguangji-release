@@ -23,7 +23,8 @@ __all__ = ['TaskService', 'SLEEP_MESSAGES', 'canonical_handle']
 SLEEP_MESSAGES = {'active': '任务防休眠已启用，屏幕可正常熄灭；任务结束后恢复正常休眠规则。',
                   'failed': 'Windows 防休眠状态设置失败，请接通电源并检查系统休眠设置；任务仍会继续。'}
 _IDLE_JOB = {"running": False, "pause_requested": False, "username": "",
-             "stage": "idle", "status": "idle", "logs": [], "counts": {}, "sleep_prevention": "off"}
+             "stage": "idle", "status": "idle", "logs": [], "counts": {}, "sleep_prevention": "off",
+             "new_files_list": [], "new_files_total": 0}
 
 
 class TaskService(QueueCoordinator, BatchRunner, ResultFinalizer):
@@ -78,9 +79,12 @@ class TaskService(QueueCoordinator, BatchRunner, ResultFinalizer):
                 for path in sorted(self.base.glob("*/manifest.json"), key=lambda p: p.stat().st_mtime, reverse=True):
                     try:
                         m = json.loads(path.read_text(encoding="utf-8"))
+                        last_run = m.get('last_run', {}) if isinstance(m.get('last_run'), dict) else {}
                         saved = {"running": m["status"] == "running", "pause_requested": False, "username": username(m["username"]),
                                  "stage": "done", "status": m["status"], "logs": [], "counts": m["counts"],
-                                 "updated_at": m.get("updated_at", ""), "run_id": m.get('run_id', ''), "task_summary": m.get('task_summary', {})}
+                                 "updated_at": m.get("updated_at", ""), "run_id": m.get('run_id', ''), "task_summary": m.get('task_summary', {}),
+                                 "new_files_list": list(last_run.get('new_media_files') or [])[:200],
+                                 "new_files_total": int(last_run.get('new_media_total') or len(last_run.get('new_media_files') or []))}
                         break
                     except (OSError, ValueError, KeyError, TypeError):
                         continue
@@ -327,6 +331,7 @@ class TaskService(QueueCoordinator, BatchRunner, ResultFinalizer):
                             stage="export" if zip_only else "repair", status="running", logs=[], counts={}, captures=0, completed=0, total=0,
                             batch={}, automatic={}, sleep_prevention='pending', interrupted=False, retry_policy={}, backup={},
                             run_id=run_id, task_summary={}, scope={}, alias_discovery={}, stage_seconds={}, page_progress={},
+                            new_files_list=[], new_files_total=0,
                             batch_started_at=ts, started_at=ts, updated_at=ts, stage_started_at=ts, finished_at="")
             self.stage_clock = self.activity_clock = self.progress_clock = time.monotonic()
             self.job.pop('work_pending', None)

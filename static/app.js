@@ -225,6 +225,12 @@
   $('job-rebuild').addEventListener('click', () => {
     if (!state.jobRunning && state.jobHandle) return action('/api/zip', {username: state.jobHandle}, () => App.choose(state.jobHandle));
   });
+  $('job-new-files-btn').addEventListener('click', () => {
+    if (state.jobHandle && state.jobNewFiles.length) App.openNewFiles(state.jobHandle, state.jobNewFiles, state.jobNewTotal);
+  });
+  $('collection-new-files-btn').addEventListener('click', () => {
+    if (state.selected && state.collectionNewFiles.length) App.openNewFiles(state.selected, state.collectionNewFiles, state.collectionNewTotal);
+  });
   $('refresh-library').addEventListener('click', () => { state.needsCollections = true; return poll(true); });
   $('reconnect-tool').addEventListener('click', async () => {
     $('reconnect-tool').disabled = true; try { await poll(true); } finally { $('reconnect-tool').disabled = false; }

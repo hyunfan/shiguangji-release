@@ -7,6 +7,7 @@ import re
 from urllib.parse import urlsplit
 
 SCHEMA = 1
+NEW_MEDIA_LIMIT = 500
 
 
 def address(value):
@@ -126,3 +127,40 @@ def inventory(posts):
             result['video_missing'] += int(not any(saved))
             result['groups_with_missing_variants'] += int(any(saved) and not all(saved))
     return result
+
+
+def new_media_records(posts, saved_paths, *, reused_paths=(), limit=NEW_MEDIA_LIMIT):
+    """Build bounded, deduplicated metadata for files newly saved during a run."""
+    order, seen = [], set()
+    items = sorted(saved_paths) if isinstance(saved_paths, (set, frozenset)) else (saved_paths or ())
+    for raw in items:
+        if isinstance(raw, str) and raw.startswith('media/') and '\\' not in raw and raw not in seen:
+            if all(part not in {'', '.', '..'} for part in raw.split('/')):
+                seen.add(raw)
+                order.append(raw)
+    if not order:
+        return []
+    reused = set(reused_paths or ())
+    found = {}
+    for post in posts:
+        pid = str(post.get('id') or '')
+        shortcode = str(post.get('shortcode') or '')
+        created_at = str(post.get('created_at') or '')
+        text = ' '.join(str(post.get('text') or '').split())[:140]
+        for media in post.get('media', []):
+            path = media.get('path')
+            if path not in seen or path in found or not is_saved(media):
+                continue
+            found[path] = {
+                'path': path,
+                'kind': 'video' if media.get('kind') == 'video' else 'image',
+                'is_cover': is_cover(media),
+                'post_id': pid,
+                'shortcode': shortcode,
+                'created_at': created_at,
+                'text': text,
+                'bytes': int(media['bytes']) if isinstance(media.get('bytes'), int) and media['bytes'] > 0 else 0,
+                'source': str(media.get('source') or 'wayback'),
+                'reused': path in reused or bool(media.get('reused_variant')),
+            }
+    return [found[path] for path in reversed(order) if path in found][:limit]

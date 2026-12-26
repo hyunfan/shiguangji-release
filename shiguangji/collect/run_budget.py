@@ -16,6 +16,7 @@ class RunBudget:
         self.idle_seconds = idle_seconds
         self.requests = 0
         self.saved_paths = set()
+        self.saved_order = []
         self.reused_paths = set()
         self.last_saved = self.started
         self.media_started = None
@@ -59,6 +60,7 @@ class RunBudget:
     def saved(self, path, local=False):
         if path not in self.saved_paths:
             self.saved_paths.add(path)
+            self.saved_order.append(path)
             if local:
                 self.reused_paths.add(path)
             self.last_saved = self.clock()

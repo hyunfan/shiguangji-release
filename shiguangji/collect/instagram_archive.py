@@ -248,10 +248,16 @@ class InstagramCollector:
         posts = self.store.posts()
         self.run_info['discovery'].update(new_posts=len(posts) - len(self.before),
                                           new_text=sum(bool(p['text']) for p in posts) - sum(bool(p['text']) for p in self.before))
+        from shiguangji.media.media_inventory import new_media_records
+        new_files = new_media_records(posts, self.budget.saved_order, reused_paths=self.budget.reused_paths) if self.budget.saved_paths else []
+        new_total = len(self.budget.saved_paths)
+        self.run_info['new_media_files'] = new_files
+        self.run_info['new_media_total'] = new_total
         manifest = export_collection(self.store, status, self.errors,
                                      full=full and self.budget.code != 'storage_low' and not self.options.get('_defer_offline_export'),
                                      run_info=self.run_info)
-        self.progress(counts=manifest['counts'], work_pending=bool(pending_queries or pending_pages))
+        self.progress(counts=manifest['counts'], work_pending=bool(pending_queries or pending_pages),
+                      new_files_list=new_files, new_files_total=new_total)
         return manifest
 
     def run(self):

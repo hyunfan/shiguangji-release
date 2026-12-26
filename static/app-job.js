@@ -114,6 +114,12 @@
     $('rebuild-zip').disabled = j.running || state.actionPending;
     $('job-panel').hidden = j.status === 'idle';
     $('job-title').textContent = `${j.username ? displayName(j.username) + ' · ' : ''}${j.running ? (s.stages[j.stage] || '正在整理') : resultStatus(j)}`;
+    const newFiles = Array.isArray(j.new_files_list) ? j.new_files_list : [];
+    const newTotal = Math.max(newFiles.length, Number(j.new_files_total) || 0);
+    state.jobNewFiles = newFiles; state.jobNewTotal = newTotal;
+    const jobNewBtn = $('job-new-files-btn');
+    jobNewBtn.hidden = !j.username || !newFiles.length;
+    if (newFiles.length) jobNewBtn.textContent = `查看本次新增（${newTotal}）`;
     sleepStatus(j); taskOutcome(j);
     $('job-detail').textContent = logs.length ? logs[logs.length - 1].text : j.status === 'paused' ? '上次整理已暂停，选择对应合集后可继续补全。' : '准备检索存档…';
     const live = $('job-live-detail'), page = j.page_progress, liveParts = [];

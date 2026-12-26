@@ -15,7 +15,7 @@ from shiguangji.core.atomic_io import temporary_lock
 from shiguangji.core.core_errors import ArchiveError, Cancelled, failure_kind
 from shiguangji.media.media_files import media_destination, saved_file_valid
 from shiguangji.media.media_files import media_extension  # noqa: F401
-from shiguangji.media.media_inventory import reuse_sibling_video, video_identity
+from shiguangji.media.media_inventory import new_media_records, reuse_sibling_video, video_identity
 from shiguangji.platforms.account_identity import Catalog, revision, search_handles
 from shiguangji.platforms.extractor import belongs, blank_post, extract, image_stem, media_item, merge_post, post_id
 from shiguangji.sources.archive_http import Client, corrupt_page, media_search_prefix, video_search_prefix
@@ -175,14 +175,19 @@ class Collector:
                              scope={'identity_pending': int(self.identity_pending()),
                                     'alias_search_pending': int(self.alias_search_pending),
                                     'local_alias_pending': int(self.local_alias_pending)})
+        posts = self.store.posts() if ('discovery' in self.run_info or self.budget.saved_paths) else None
         if 'discovery' in self.run_info:
-            info, posts = self.run_info['discovery'], self.store.posts()
+            info = self.run_info['discovery']
             info.update(posts_after=len(posts), text_after=sum(bool(p['text']) for p in posts),
                         captures_after=self.store.db.execute('SELECT COUNT(*) FROM captures').fetchone()[0],
                         resource_captures=len(self.resource_captures),
                         nearby_handles=sorted(self.neighbor_handles)[:3] if not posts else [])
             info.update(new_posts=max(0, info['posts_after'] - info['posts_before']),
                         new_text=max(0, info['text_after'] - info['text_before']))
+        new_files = new_media_records(posts, self.budget.saved_order, reused_paths=self.budget.reused_paths) if self.budget.saved_paths else []
+        new_total = len(self.budget.saved_paths)
+        self.run_info['new_media_files'] = new_files
+        self.run_info['new_media_total'] = new_total
         try:
             manifest = export_collection(self.store, status, self.errors,
                                          full=status != "running" and self.budget.code != 'storage_low' and not self.options.get('_defer_offline_export'),
@@ -203,7 +208,8 @@ class Collector:
                               'alias_search_pending': int(self.alias_search_pending),
                               'alias_search_checked': int(self.identities.search_report(self.handle).get('checked', 0)),
                               'local_alias_pending': int(self.local_alias_pending),
-                              'local_alias_checked': int(self.setting('local_alias_checked') or 0)})
+                              'local_alias_checked': int(self.setting('local_alias_checked') or 0)},
+                      new_files_list=new_files, new_files_total=new_total)
 
     def clear_resolved_errors(self):
         self.errors = [e for e in self.errors if e["stage"] != "快照读取失败"

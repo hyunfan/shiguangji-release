@@ -7,8 +7,9 @@
     stateGeneration: 0, cacheGeneration: 0, loadSequence: 0, librarySequence: 0, needsCollections: true, storageRevision: '',
     supportsMultiSource: false, supportsDiscovery: false, supportsRepair: false, supportsAuto: false,
     supportsDelete: false, supportsDesktopLauncher: false, supportsIdentity: false, supportsPagination: false, supportsQueue: false,
-    jobRunning: false, jobHandle: '', actionPending: false, queueSubmission: null, cloudFormReady: false,
-    selected: '', preferred: '', selectedPosts: null, selectedCollecting: false, selectedSummary: null, lastUpdate: '',
+    jobRunning: false, jobHandle: '', jobNewFiles: [], jobNewTotal: 0, actionPending: false, queueSubmission: null, cloudFormReady: false,
+    selected: '', preferred: '', selectedPosts: null, selectedCollecting: false, selectedSummary: null,
+    collectionNewFiles: [], collectionNewTotal: 0, newFilesModal: null, lastUpdate: '',
     inputEdited: false, closeAddOnLoad: false,
     identityTarget: '', identityBusy: false, deleteTarget: '', deleting: false,
   };
@@ -36,6 +37,27 @@
   function localTime(value) {
     const date = new Date(value);
     return Number.isFinite(date.getTime()) ? date.toLocaleString('zh-CN', {hour12: false}) : value;
+  }
+  function formatBytes(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(0) + ' KB';
+    return n + ' B';
+  }
+  function safeMediaUrl(handle, path) {
+    if (!handle || typeof path !== 'string' || !path.startsWith('media/') || path.includes('\\')) return '';
+    const parts = path.split('/');
+    if (parts.some(part => !part || part === '.' || part === '..')) return '';
+    return '/collections/' + encodeURIComponent(handle) + '/' + parts.map(encodeURIComponent).join('/');
+  }
+  function sourceLabel(source, reused) {
+    if (reused) return '本地复用';
+    return ({
+      wayback: 'Wayback 存档', live_cdn: '原始媒体链接', common_crawl: 'Common Crawl',
+      fxtwitter: 'FxTwitter 镜像', vxtwitter: 'VxTwitter 镜像', syndication: '公开嵌入线索',
+      hls: 'HLS 视频合并', hls_wayback: 'Wayback HLS 合并', sibling: '同视频复用',
+    }[source] || source || 'Wayback 存档');
   }
   function aliasText(search = {}, identity = null) {
     const names = identity ? linkedNames(identity).map(a => a.username) :
@@ -108,6 +130,6 @@
   }
   Object.assign(App, {
     state, inputPlatform, $, el, api, isInstagram, displayName, actionControls, statusBadge, aliasText,
-    localTime, linkedNames, error, installToken, responses,
+    localTime, formatBytes, safeMediaUrl, sourceLabel, linkedNames, error, installToken, responses,
   });
 })();

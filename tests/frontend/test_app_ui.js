@@ -1405,3 +1405,73 @@ test('storage offload requires confirmation dialog and displays verified freed b
   assert.equal(app.posts()[0].body.confirm_offload_local,true);
   assert.match(app.get('storage-result').textContent,/3 个网盘恢复包.*3\.00 GiB/);
 });
+
+test('new-files buttons show counts, open modal, filter by media type and sanitize paths/text',async()=>{
+  const items=[
+    {path:'media/pic 1.jpg',kind:'image',is_cover:false,post_id:'101',created_at:'2024-05-01T00:00:00Z',text:'<script>x</script> photo',bytes:2048,source:'live_cdn',reused:false},
+    {path:'media/clip.mp4',kind:'video',is_cover:false,post_id:'102',created_at:'2024-05-02T00:00:00Z',text:'video post',bytes:3*1024*1024,source:'common_crawl',reused:false},
+    {path:'media/../evil.jpg',kind:'image',post_id:'999',text:'ignored'},
+  ];
+  const app=createApp({handler:(call,server)=>{
+    if(call.path==='/api/state')return response({token:server.token,capabilities:['new_files_viewer'],stages:{},job:{...idleJob(),username:'alice',status:'complete',new_files_list:items,new_files_total:5}});
+    if(call.path==='/api/collection/alice')return response({...server.manifests.get('alice'),last_run:{new_media_files:items,new_media_total:5}});
+  }});
+  await settle();
+  assert.equal(app.get('job-new-files-btn').hidden,false);
+  assert.match(app.get('job-new-files-btn').textContent,/5/);
+  assert.equal(app.get('collection-new-files-btn').hidden,false);
+  assert.match(app.get('collection-new-files-btn').textContent,/5 个文件/);
+  await app.get('collection-new-files-btn').fire('click');
+  assert.equal(app.get('new-files-dialog').open,true);
+  assert.equal(app.get('new-files-grid').children.length,2,'unsafe path must be excluded');
+  assert.match(app.get('new-files-summary').textContent,/图片 1 · 视频 1 · 当前展示最近 2 个/);
+  assert.match(app.get('new-files-grid').textContent,/<script>x<\/script> photo/);
+  await app.get('new-files-filter-video').fire('click');
+  assert.equal(app.get('new-files-grid').children.length,1);
+  assert.match(app.get('new-files-grid').textContent,/Common Crawl/);
+  await app.get('new-files-filter-image').fire('click');
+  assert.equal(app.get('new-files-grid').children.length,1);
+  assert.match(app.get('new-files-grid').textContent,/原始媒体链接/);
+  await app.get('new-files-close').fire('click');
+  assert.equal(app.get('new-files-dialog').open,false);
+});
+
+test('new-files modal locate-post closes dialog and filters the timeline search',async()=>{
+  let searchFired=0;
+  const items=[{path:'media/a.jpg',kind:'image',post_id:'88888',shortcode:'SH_9',text:'found it',bytes:1024,source:'wayback'}];
+  const app=createApp({users:['alice','bob'],preferred:'bob',handler:(call,server)=>{
+    if(call.path==='/api/state')return response({token:server.token,capabilities:['new_files_viewer'],stages:{},job:{...idleJob(),username:'alice',status:'complete',new_files_list:items,new_files_total:1}});
+  }});
+  app.get('search').addEventListener('input',()=>{searchFired++;});
+  await settle();
+  await app.get('job-new-files-btn').fire('click');
+  assert.equal(app.get('new-files-dialog').open,true);
+  const card=app.get('new-files-grid').children[0];
+  const locateBtn=card.children[1].children.at(-1).children.at(-1);
+  assert.equal(locateBtn.textContent,'定位到帖子');
+  await locateBtn.fire('click');await settle();
+  assert.equal(app.get('new-files-dialog').open,false);
+  assert.equal(app.get('search').value,'SH_9');
+  assert.equal(searchFired,1);
+  assert.equal(app.shown.at(-1).data.username,'alice');
+});
+
+test('sidebar library-filter filters visible collections by username and alias without extra API calls',async()=>{
+  const app=createApp({users:['alice','bob'],handler:(call,server)=>{
+    if(call.path==='/api/collections')return response([
+      {...server.manifests.get('alice'),identity:{status:'verified',user_id:'1',aliases:[{username:'oldstar',state:'verified'}]}},
+      server.manifests.get('bob'),
+    ]);
+  }});
+  await settle();
+  const callsBefore=app.calls.length;
+  app.get('library-filter').value='oldstar';
+  await app.get('library-filter').fire('input');
+  assert.equal(app.get('library').children[0].hidden,false);
+  assert.equal(app.get('library').children[1].hidden,true);
+  app.get('library-filter').value='bob';
+  await app.get('library-filter').fire('input');
+  assert.equal(app.get('library').children[0].hidden,true);
+  assert.equal(app.get('library').children[1].hidden,false);
+  assert.equal(app.calls.length,callsBefore);
+});

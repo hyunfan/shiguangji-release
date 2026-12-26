@@ -46,7 +46,12 @@ class ResultFinalizer:
             final = self.export_summary(manifest)
         else:
             info.pop('task_summary', None)
+            new_files = list(self.job['new_files_list'][:500]) if 'new_files_list' in self.job else list(info.get('new_media_files') or [])[:500]
+            new_total = max(len(new_files), int(self.job.get('new_files_total') or 0),
+                            int(self.job.get('automatic', {}).get('new_files') or 0),
+                            int(self.job.get('batch', {}).get('new_files') or 0))
             info.update(run_id=self.job.get('run_id', ''), automatic=self.job.get('automatic', {}),
+                        new_media_files=new_files, new_media_total=new_total,
                         options={k: options[k] for k in ('mode', 'multi_source', 'common_crawl', 'public_mirrors', 'max_pages') if k in options})
             final = task_summary({**manifest, **{k: self.job[k] for k in ('run_id', 'automatic', 'batch', 'work_pending', 'alias_discovery') if k in self.job},
                                   'last_run': info, 'task_summary': {}, 'status': status, 'mode': options.get('mode', 'full'),

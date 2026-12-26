@@ -1,11 +1,16 @@
-/* Collection panel: library list, selected collection, identity and delete dialogs. */
+/* Collection panel: library list, selected collection, new-files viewer, identity and delete dialogs. */
 (() => {
   'use strict';
   const App = window.ShiguangjiApp;
-  const {state, $, el, isInstagram, linkedNames, aliasText, api, displayName, statusBadge, error, responses} = App;
+  const {
+    state, $, el, isInstagram, linkedNames, aliasText, api, displayName,
+    statusBadge, formatBytes, safeMediaUrl, sourceLabel, error, responses,
+  } = App;
   function choose(handle, automatic = false) {
     state.selected = handle; state.selectedPosts = null; state.selectedCollecting = false;
-    state.selectedSummary = null; state.lastUpdate = ''; state.loadSequence++;
+    state.selectedSummary = null; state.collectionNewFiles = []; state.collectionNewTotal = 0;
+    state.lastUpdate = ''; state.loadSequence++;
+    $('collection-new-files-btn').hidden = true;
     if (!automatic || !state.inputEdited) {
       $('username').value = isInstagram(handle) ? handle.slice(11) : handle;
       $('platform').value = isInstagram(handle) ? 'instagram' : 'x';
@@ -25,6 +30,14 @@
     note.hidden = !identity || isInstagram(state.selected);
     note.textContent = identity ? aliasText(identity?.search || {}, identity) : '';
   }
+  function applyLibraryFilter() {
+    const q = ($('library-filter').value || '').trim().toLowerCase();
+    for (const child of $('library').children) {
+      if (child.tagName !== 'button' && child.tagName !== 'BUTTON') continue;
+      const haystack = (child._filterKey || child.textContent || '').toLowerCase();
+      child.hidden = Boolean(q && !haystack.includes(q));
+    }
+  }
   async function library() {
     const sequence = ++state.librarySequence, generation = state.cacheGeneration, items = await api('/api/collections');
     if (sequence !== state.librarySequence || generation !== state.cacheGeneration) return null;
@@ -37,9 +50,11 @@
       if (m.task_summary) { const badge = el('span'); statusBadge(badge, m.task_summary); b.append(badge); }
       const names = linkedNames(m.identity);
       if (names.length) b.append(el('span', 'library-identity', '同一账号 · ' + names.map(a => '@' + a.username).join('、')));
+      b._filterKey = [m.username, displayName(m.username), ...names.map(a => a.username)].join(' ').toLowerCase();
       b.addEventListener('click', () => select(m.username));
       list.append(b);
     });
+    applyLibraryFilter();
     return items;
   }
   async function select(handle) {
@@ -57,6 +72,12 @@
     state.selectedSummary = m.task_summary || null; const empty = state.selectedPosts === 0; App.discoveryControl();
     if (state.closeAddOnLoad) { $('add-account').open = false; state.closeAddOnLoad = false; }
     $('welcome').hidden = true; $('collection').hidden = false;
+    const newFiles = Array.isArray(m.last_run?.new_media_files) ? m.last_run.new_media_files : [];
+    const newTotal = Math.max(newFiles.length, Number(m.last_run?.new_media_total) || 0);
+    state.collectionNewFiles = newFiles; state.collectionNewTotal = newTotal;
+    const newBtn = $('collection-new-files-btn');
+    newBtn.hidden = !newFiles.length;
+    if (newFiles.length) newBtn.textContent = `本次新增 ${newTotal} 个文件`;
     const offline = $('offline-link');
     offline.href = '/collections/' + handle + '/index.html';
     offline.textContent = m.collecting ? '打开上次保存的离线版' : empty ? '查看空清单（0 条内容）' : '打开离线版';
@@ -88,6 +109,92 @@
       } : null);
       state.lastUpdate = revision;
     }
+  }
+  async function locatePost(handle, targetId) {
+    $('new-files-dialog').close();
+    if (handle && state.selected !== handle) await select(handle);
+    const search = $('search');
+    if (search && targetId) {
+      search.value = targetId;
+      if (typeof Event !== 'undefined' && search.dispatchEvent) search.dispatchEvent(new Event('input'));
+      else search.fire?.('input');
+    }
+    $('collection').scrollIntoView?.({behavior: 'smooth', block: 'start'});
+  }
+  function renderNewFiles() {
+    const modal = state.newFilesModal;
+    if (!modal) return;
+    const {handle, items, total, filter} = modal;
+    const images = items.filter(it => it.kind !== 'video').length;
+    const videos = items.filter(it => it.kind === 'video').length;
+    $('new-files-title').textContent = `${displayName(handle)} · 本次新增 ${total} 个文件`;
+    $('new-files-summary').textContent = `图片 ${images} · 视频 ${videos}` + (total > items.length ? ` · 当前展示最近 ${items.length} 个` : '');
+    const tabMap = [
+      ['new-files-filter-all', 'all', `全部（${items.length}）`],
+      ['new-files-filter-image', 'image', `图片（${images}）`],
+      ['new-files-filter-video', 'video', `视频（${videos}）`],
+    ];
+    for (const [id, key, label] of tabMap) {
+      const btn = $(id);
+      btn.textContent = label;
+      btn.classList.toggle('active', filter === key);
+    }
+    const filtered = items.filter(it => filter === 'all' || (filter === 'video' ? it.kind === 'video' : it.kind !== 'video'));
+    const grid = $('new-files-grid');
+    grid.replaceChildren();
+    $('new-files-empty').hidden = filtered.length > 0;
+    for (const item of filtered) {
+      const url = safeMediaUrl(handle, item.path);
+      if (!url) continue;
+      const filename = item.path.split('/').pop() || 'media';
+      const card = el('article', 'new-file-card');
+      const media = el('div', 'new-file-media');
+      if (item.kind === 'video') {
+        const video = el('video');
+        video.src = url; video.controls = true; video.preload = 'metadata'; video.playsInline = true;
+        media.append(video);
+      } else {
+        const link = el('a', 'new-file-preview');
+        link.href = url; link.target = '_blank'; link.rel = 'noopener';
+        const img = el('img');
+        img.src = url; img.loading = 'lazy';
+        img.alt = item.is_cover ? '视频封面' : '本次新增图片';
+        link.append(img);
+        media.append(link);
+      }
+      if (item.is_cover) media.append(el('span', 'new-file-badge', '视频封面'));
+      else if (item.kind === 'video') media.append(el('span', 'new-file-badge', '视频'));
+      const dl = el('a', 'media-download', '下载 ↓');
+      dl.href = url; dl.download = filename;
+      media.append(dl);
+      const body = el('div', 'new-file-body');
+      const meta = el('div', 'new-file-meta');
+      meta.append(el('span', 'source-tag', sourceLabel(item.source, item.reused)));
+      const sizeText = formatBytes(item.bytes);
+      if (sizeText) meta.append(el('span', '', '· ' + sizeText));
+      if (item.created_at) meta.append(el('span', '', '· ' + String(item.created_at).slice(0, 10)));
+      body.append(meta);
+      if (item.text) body.append(el('p', 'new-file-snippet', item.text));
+      const footer = el('div', 'new-file-actions');
+      const postRef = item.shortcode || item.post_id || '';
+      footer.append(el('span', '', postRef ? '#' + postRef : filename));
+      if (postRef) {
+        const locate = el('button', 'text-button locate-post', '定位到帖子');
+        locate.type = 'button';
+        locate.addEventListener('click', () => locatePost(handle, postRef));
+        footer.append(locate);
+      }
+      body.append(footer);
+      card.append(media, body);
+      grid.append(card);
+    }
+  }
+  function openNewFiles(handle, items, total = 0) {
+    const valid = (Array.isArray(items) ? items : []).filter(it => it && safeMediaUrl(handle, it.path));
+    if (!handle || !valid.length) return;
+    state.newFilesModal = {handle, items: valid, total: Math.max(valid.length, Number(total) || 0), filter: 'all'};
+    renderNewFiles();
+    $('new-files-dialog').showModal();
   }
   async function loadIdentity() {
     const target = state.identityTarget, info = await api('/api/identity/' + encodeURIComponent(target));
@@ -139,6 +246,15 @@
     } catch (e) { $('identity-message').textContent = e.message; }
     finally { state.identityBusy = false; try { await loadIdentity(); } catch (e) { $('identity-message').textContent = e.message; } }
   }
+  $('library-filter').addEventListener('input', applyLibraryFilter);
+  $('new-files-close').addEventListener('click', () => { $('new-files-dialog').close(); });
+  for (const [id, key] of [['new-files-filter-all', 'all'], ['new-files-filter-image', 'image'], ['new-files-filter-video', 'video']]) {
+    $(id).addEventListener('click', () => {
+      if (!state.newFilesModal) return;
+      state.newFilesModal.filter = key;
+      renderNewFiles();
+    });
+  }
   $('identity-button').addEventListener('click', async () => {
     if (!state.supportsIdentity || !state.selected || state.actionPending) return;
     state.identityTarget = state.selected; $('more-actions').open = false; $('identity-message').textContent = '';
@@ -179,5 +295,5 @@
       await App.poll(true);
     }
   });
-  Object.assign(App, {select, choose, library, load});
+  Object.assign(App, {select, choose, library, load, openNewFiles, renderNewFiles, applyLibraryFilter});
 })();
