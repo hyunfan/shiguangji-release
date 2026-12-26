@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 from shiguangji.collect.run_budget import RunBudget, RunLimit
-from shiguangji.core.archive_support import (DATA, HOSTS, PARSER_CACHE_VERSION, age_seconds, media_context,
+from shiguangji.core.archive_support import (DATA, HOSTS, PARSER_CACHE_VERSION, SECONDARY_HOSTS, age_seconds, media_context,
     missing_cache_valid, neighboring_handle, now, raw_snapshot_name, replay)
 from shiguangji.core.archive_support import INDEX_POLICY_VERSION, write_json  # noqa: F401
 from shiguangji.core.atomic_io import temporary_lock
@@ -339,9 +339,23 @@ class Collector:
                     self.index_ok += 1
                     self.log(f"复用本轮已完成的 {host} 索引。")
                     continue
+                is_secondary = host in SECONDARY_HOSTS
+                if is_secondary and not self.retry_policy.host_allowed("web.archive.org"):
+                    self.log(f"Wayback 处于冷却期，跳过低频镜像域名 {host}。")
+                    continue
                 self.log(f"检索 @{handle} 在 {host} 的历史页面…")
                 if (discovery := self.run_info.get('discovery')) is not None:
                     discovery['queried_hosts'] += 1
+                saved_attempts = getattr(self.client, "attempts", None)
+                saved_host_state = None
+                if is_secondary:
+                    if isinstance(saved_attempts, int) and saved_attempts > 1:
+                        self.client.attempts = 1
+                    hosts_map = getattr(self.retry_policy, "data", {}).get("hosts")
+                    if isinstance(hosts_map, dict) and "web.archive.org" in hosts_map:
+                        saved_host_state = dict(hosts_map["web.archive.org"])
+                    elif isinstance(hosts_map, dict):
+                        saved_host_state = False
                 try:
                     if hasattr(self.client, "cdx_pages"):
                         resume = checkpoint['resume_key'] if checkpoint else ""
@@ -367,10 +381,20 @@ class Collector:
                     self.index_ok += 1
                     self.store.db.execute("INSERT OR REPLACE INTO queries VALUES(?,?,?)", (url, now(), ""))
                 except ArchiveError as e:
+                    if is_secondary and saved_host_state is not None:
+                        hosts_map = getattr(self.retry_policy, "data", {}).get("hosts")
+                        if isinstance(hosts_map, dict):
+                            if saved_host_state is False:
+                                hosts_map.pop("web.archive.org", None)
+                            else:
+                                hosts_map["web.archive.org"] = saved_host_state
                     if discovery is not None:
                         discovery['failed_hosts'] += 1
                     self.issue("索引失败", url, e)
                     self.store.db.execute("INSERT OR REPLACE INTO queries VALUES(?,?,?)", (url, now(), str(e)))
+                finally:
+                    if is_secondary and saved_attempts is not None:
+                        self.client.attempts = saved_attempts
                 self.store.db.commit()
         if self.index_ok == self.index_expected:
             self.store.db.execute('DELETE FROM index_progress')

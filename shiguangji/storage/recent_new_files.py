@@ -1,16 +1,22 @@
 """Cross-account journal of recently saved media files across runs and queues."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import threading
+import time
 from shiguangji.core.atomic_io import atomic_write_text
 from shiguangji.core.stored_text import file_stamp
 
 JOURNAL_NAME = '.recent-new-files.json'
 MAX_RECENT_ITEMS = 500
+_MEDIA_EXTS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.mp4', '.webm', '.mov'}
+_VIDEO_EXTS = {'.mp4', '.webm', '.mov'}
 _lock = threading.RLock()
 _cache = {}
+_saved_cache = {}
 
 
 def _valid_path(path):
@@ -126,3 +132,100 @@ def read_recent_new_files(base, *, live_handle='', live_items=(), limit=300):
         counts[entry['handle']] = counts.get(entry['handle'], 0) + 1
     accounts = [{'handle': h, 'count': c} for h, c in counts.items()]
     return {'items': merged[:max(1, min(MAX_RECENT_ITEMS, int(limit)))], 'total': len(merged), 'accounts': accounts}
+
+
+def _scan_media_dir(handle, media_dir):
+    rows = []
+    stack = [(media_dir, '')]
+    while stack:
+        folder, rel_prefix = stack.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((Path(entry.path), f'{rel_prefix}{name}/'))
+                    elif entry.is_file(follow_symlinks=False):
+                        ext = Path(name).suffix.lower()
+                        if ext not in _MEDIA_EXTS:
+                            continue
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if st.st_size <= 0:
+                            continue
+                        rows.append((st.st_mtime_ns, handle, f'media/{rel_prefix}{name}', ext in _VIDEO_EXTS, st.st_size))
+        except OSError:
+            continue
+    return rows
+
+
+def read_recent_saved_media(base, *, limit=150):
+    """Scan local media/ folders across collections and return most recently written media."""
+    base = Path(base)
+    limit = max(1, min(300, int(limit)))
+    cache_key = (str(base), limit)
+    now_mono = time.monotonic()
+    with _lock:
+        cached = _saved_cache.get(cache_key)
+        if cached and now_mono - cached[0] < 30:
+            return cached[1]
+    candidates = []
+    try:
+        with os.scandir(base) as dirs:
+            for entry in dirs:
+                if not entry.is_dir(follow_symlinks=False) or entry.name.startswith('.'):
+                    continue
+                folder = Path(entry.path)
+                media_dir = folder / 'media'
+                if media_dir.is_dir() and (folder / 'manifest.json').is_file():
+                    candidates.extend(_scan_media_dir(entry.name, media_dir))
+    except OSError:
+        return {'items': [], 'total': 0, 'accounts': []}
+    candidates.sort(key=lambda r: r[0], reverse=True)
+    total = len(candidates)
+    top = candidates[:limit]
+    handles_needed = {r[1] for r in top}
+    meta_by_handle = {}
+    for handle in handles_needed:
+        path_meta = {}
+        try:
+            doc = json.loads((base / handle / 'manifest.json').read_text(encoding='utf-8'))
+            for post in doc.get('posts', []):
+                pid = str(post.get('id') or '')
+                sc = str(post.get('shortcode') or '')
+                created = str(post.get('created_at') or '')
+                text = ' '.join(str(post.get('text') or '').split())[:140]
+                for media in post.get('media', []):
+                    mpath = media.get('path')
+                    if isinstance(mpath, str) and mpath not in path_meta:
+                        path_meta[mpath] = (pid, sc, created, text, str(media.get('source') or 'wayback'))
+        except (OSError, ValueError, TypeError):
+            pass
+        meta_by_handle[handle] = path_meta
+    items, counts = [], {}
+    for mtime_ns, handle, rel_path, is_vid, size in top:
+        pid, sc, created, text, source = meta_by_handle.get(handle, {}).get(rel_path, ('', '', '', '', 'wayback'))
+        saved_iso = datetime.fromtimestamp(mtime_ns / 1e9, timezone.utc).isoformat().replace('+00:00', 'Z')
+        items.append({
+            'handle': handle,
+            'path': rel_path,
+            'kind': 'video' if is_vid else 'image',
+            'is_cover': False,
+            'post_id': pid,
+            'shortcode': sc,
+            'created_at': created or saved_iso,
+            'saved_at': saved_iso,
+            'text': text,
+            'bytes': size,
+            'source': source,
+            'reused': False,
+        })
+        counts[handle] = counts.get(handle, 0) + 1
+    result = {'items': items, 'total': total, 'accounts': [{'handle': h, 'count': c} for h, c in counts.items()]}
+    with _lock:
+        _saved_cache[cache_key] = (now_mono, result)
+        while len(_saved_cache) > 8:
+            _saved_cache.pop(next(iter(_saved_cache)))
+    return result

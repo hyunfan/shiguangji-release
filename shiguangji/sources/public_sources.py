@@ -116,13 +116,14 @@ def author_matches(post, author):
     return (uid.isdigit() and expected == {uid}) if expected else str(author.get('screen_name', '')).lower() == post.get('username', '').lower()
 
 
-def _public_sources(pid, handle, enable_mirrors):
-    sources = [("syndication", "https://cdn.syndication.twimg.com/tweet-result?" + urlencode(
-        {"id": pid, "lang": "en", "token": syndication_token(pid)}))]
-    if enable_mirrors:
-        sources += [("fxtwitter", f"https://api.fxtwitter.com/{handle}/status/{pid}"),
-                    ("vxtwitter", f"https://api.vxtwitter.com/{handle}/status/{pid}")]
-    return sources
+def _public_sources(pid, handle, enable_mirrors, *, fast_stop=False):
+    syndication = ("syndication", "https://cdn.syndication.twimg.com/tweet-result?" + urlencode(
+        {"id": pid, "lang": "en", "token": syndication_token(pid)}))
+    if not enable_mirrors:
+        return [syndication]
+    mirrors = [("fxtwitter", f"https://api.fxtwitter.com/{handle}/status/{pid}"),
+               ("vxtwitter", f"https://api.vxtwitter.com/{handle}/status/{pid}")]
+    return mirrors + [syndication] if fast_stop else [syndication] + mirrors
 
 
 def _fetch_metadata(url, fetch, check):
@@ -182,7 +183,7 @@ def _record_failure(report, exc):
                         f"HTTP {code}" if isinstance(code, int) else type(exc).__name__)
 
 
-def discover(post, fetch, check, log, enable_mirrors=False, recover_text=False):
+def discover(post, fetch, check, log, enable_mirrors=False, recover_text=False, *, fast_stop=False):
     """Return validated media and update post['source_checks'] diagnostics."""
     pid, handle = str(post.get("id", "")), str(post.get("username", "")).lower()
     if not re.fullmatch(r"[0-9]{1,25}", pid) or not re.fullmatch(r"[a-z0-9_]{1,15}", handle):
@@ -190,8 +191,8 @@ def discover(post, fetch, check, log, enable_mirrors=False, recover_text=False):
     checks = post.get("source_checks") if isinstance(post.get("source_checks"), dict) else post.setdefault("source_checks", {})
     if not isinstance(checks, dict):
         checks = post["source_checks"] = {}
-    found, gated = {}, post.get("content_reason") == "restricted"
-    for source, url in _public_sources(pid, handle, enable_mirrors):
+    found, gated, fx_not_found = {}, post.get("content_reason") == "restricted", False
+    for source, url in _public_sources(pid, handle, enable_mirrors, fast_stop=fast_stop):
         check()
         now = utc_now()
         report = checks[source] = {"source": source, "checked_at": now, "evidence_url": url,
@@ -204,6 +205,9 @@ def discover(post, fetch, check, log, enable_mirrors=False, recover_text=False):
             if status:
                 gated = gated or status == "restricted"
                 report.update(status=status, error=error)
+                if fast_stop and source == "fxtwitter" and status == "not_found":
+                    fx_not_found = True
+                    break
                 continue
             author = _dict(tweet.get("user") if source == "syndication" else tweet.get("author"))
             if str(tweet.get("id_str") or tweet.get("id") or "") != pid or not author_matches(post, author):
@@ -224,6 +228,8 @@ def discover(post, fetch, check, log, enable_mirrors=False, recover_text=False):
                     found[item["key"]] = {**item, "source": source, "evidence_url": url,
                                           "discovered_at": now, "source_kind": "current_public"}
             report.update(status="found" if own else "no_media", media=len(own))
+            if fast_stop and own:
+                break
             if recover_text and post.get('text'):
                 report['text_recovered'] = True
                 if own or not any(tok in post['text'] for tok in ('t.co/', 'pic.twitter.com/')):
@@ -233,6 +239,11 @@ def discover(post, fetch, check, log, enable_mirrors=False, recover_text=False):
                 raise
             check()
             _record_failure(report, exc)
+            if fast_stop and source == "fxtwitter" and report.get("status") == "not_found":
+                fx_not_found = True
+                break
         finally:
             log(f"公开媒体来源 {source}：帖子 {pid}，{report['status']}，候选 {report['media']} 项。")
+        if fast_stop and fx_not_found:
+            break
     return list(found.values())

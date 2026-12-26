@@ -46,6 +46,8 @@
     $('repair-button').disabled = locked || !state.selected || state.selectedPosts === 0 || !state.supportsRepair;
     $('repair-button').textContent = '仅下载已知媒体';
     $('delete-button').hidden = !state.supportsDelete;
+    $('open-folder-button').hidden = !state.supportsOpenFolder || !state.selected;
+    $('open-folder-button').disabled = state.actionPending || state.connectionError || !state.selected;
     const busy = state.selectedCollecting || (state.jobRunning && state.jobHandle === state.selected);
     $('delete-button').disabled = state.actionPending || !state.selected || busy;
     $('delete-note').hidden = !state.supportsDelete || !busy;
@@ -111,6 +113,8 @@
       state.supportsPagination = has('post_pagination'); state.supportsQueue = has('task_queue');
       state.supportsIdentity = has('account_identity'); state.supportsDiscovery = has('post_discovery');
       state.supportsRecentNewFiles = has('recent_new_files');
+      state.supportsRecentSaved = has('recent_saved_media');
+      state.supportsOpenFolder = has('open_folder');
       state.recentNewFilesCount = Number(s.recent_new_files_count) || 0;
       const recentBtn = $('recent-new-files-btn');
       recentBtn.hidden = !state.supportsRecentNewFiles;
@@ -185,8 +189,24 @@
     });
   });
   for (const [id, path] of [['queue-pause', '/api/queue/pause'], ['queue-resume', '/api/queue/resume'],
-      ['queue-clear', '/api/queue/clear-finished'], ['pause-button', '/api/pause'], ['cloud-backup-sync', '/api/cloud-backup/sync']])
+      ['queue-clear', '/api/queue/clear-finished'], ['queue-clear-inline', '/api/queue/clear-finished'], ['pause-button', '/api/pause'], ['cloud-backup-sync', '/api/cloud-backup/sync']])
     $(id).addEventListener('click', () => action(path, {}));
+  $('open-folder-button').addEventListener('click', () => {
+    if (state.supportsOpenFolder && state.selected) return action('/api/open-folder', {username: state.selected, media: true});
+  });
+  $('job-dismiss').addEventListener('click', () => {
+    state.jobDismissKey = $('job-dismiss')._jobKey || '';
+    $('job-panel').classList.toggle('job-dismissed', Boolean(state.jobDismissKey));
+  });
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', e => {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = String(e.target?.tagName || '').toLowerCase();
+      if (['input', 'textarea', 'select'].includes(tag)) return;
+      const search = $('search');
+      if (search && !$('collection').hidden) { e.preventDefault(); search.focus?.(); }
+    });
+  }
   $('cloud-backup-save').addEventListener('click', () => action('/api/cloud-backup', {
     enabled: $('cloud-backup-enabled').checked, destination: $('cloud-backup-path').value, cleanup_local: $('cloud-backup-cleanup').checked,
   }, () => { state.cloudFormReady = false; }));

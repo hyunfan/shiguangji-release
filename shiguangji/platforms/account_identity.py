@@ -2,6 +2,7 @@
 from __future__ import annotations
 from contextlib import closing
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -161,7 +162,9 @@ class Catalog:
         started = time.monotonic()
         row = self.db.execute("SELECT value FROM settings WHERE key='scan_cursor'").fetchone()
         cursor = row[0] if row else ''
-        entries = []
+        folder_stamps = {r[0][12:]: r[1] for r in self.db.execute(
+            "SELECT key,value FROM settings WHERE key LIKE 'scan_folder:%'")}
+        entries, pending_stamps, raw_index = [], {}, {}
         for folder in sorted(self.base.iterdir()):
             check()
             if (folder.is_symlink() or folder.resolve().parent != self.base.resolve()
@@ -171,11 +174,38 @@ class Catalog:
             if not dbpath.is_file():
                 continue
             try:
+                db_st = dbpath.stat()
+                raw_dir = folder / 'raw'
+                raw_mtime = raw_dir.stat().st_mtime_ns if raw_dir.is_dir() else 0
+                stamp = json.dumps([db_st.st_size, db_st.st_mtime_ns, raw_mtime, VERSION])
+            except OSError:
+                continue
+            if not cursor and folder_stamps.get(folder.name) == stamp:
+                continue
+            pending_stamps[folder.name] = stamp
+            if raw_dir.is_dir():
+                phys = {}
+                try:
+                    with os.scandir(raw_dir) as dir_entries:
+                        for e in dir_entries:
+                            if not e.is_file(follow_symlinks=False):
+                                continue
+                            if e.name.endswith('.txt'):
+                                st = e.stat(follow_symlinks=False)
+                                phys[e.name] = (st.st_size, st.st_mtime_ns, False)
+                            elif e.name.endswith('.txt.gz') and e.name[:-3] not in phys:
+                                st = e.stat(follow_symlinks=False)
+                                phys[e.name[:-3]] = (st.st_size, st.st_mtime_ns, True)
+                except OSError:
+                    pass
+                raw_index[folder.name] = phys
+            try:
                 with closing(sqlite3.connect(f'file:{dbpath.as_posix()}?mode=ro', uri=True, timeout=2)) as db:
                     for ts, url in db.execute("SELECT timestamp,original FROM captures WHERE status='done'"):
                         name = raw_snapshot_name(ts, url)
                         entries.append((folder.name + '/' + name, folder, name, ts, url))
             except sqlite3.OperationalError:
+                pending_stamps.pop(folder.name, None)
                 continue
         entries.sort()
         pending = [row for row in entries if row[0] > cursor]
@@ -188,6 +218,16 @@ class Catalog:
                     with self.db:
                         self.db.execute("INSERT OR REPLACE INTO settings VALUES('scan_cursor',?)", (last_key,))
                 return {'processed': processed, 'remaining': len(pending) - number}
+            phys_map = raw_index.get(folder.name)
+            if phys_map is not None:
+                phys = phys_map.get(name)
+                if phys is None:
+                    last_key = key
+                    continue
+                prev = checked_map.get((folder.name, name))
+                if prev and prev[1] == phys[1] and prev[2] == VERSION and (phys[2] or prev[0] == phys[0]):
+                    last_key = key
+                    continue
             path = folder / 'raw' / name
             try:
                 from shiguangji.core.stored_text import logical_stat, read_text
@@ -205,6 +245,8 @@ class Catalog:
                 progress(completed=len(entries) - len(pending) + number + 1, total=len(entries))
         with self.db:
             self.db.execute("DELETE FROM settings WHERE key='scan_cursor'")
+            for name, stamp in pending_stamps.items():
+                self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ('scan_folder:' + name, stamp))
         return {'processed': processed, 'remaining': 0}
 
 

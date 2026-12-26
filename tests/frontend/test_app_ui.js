@@ -1509,3 +1509,55 @@ test('topbar recent-new-files center filters across accounts, shows sidebar badg
   assert.equal(app.get('new-files-grid').children.length,1);
   assert.match(app.get('new-files-grid').textContent,/@bob/);
 });
+
+test('sidebar sort, recent-saved fallback, inline queue clear, job dismiss, open-folder and disk usage work',async()=>{
+  let storageVal=storageState();
+  const app=createApp({users:['zoe','amy'],handler:(call,server)=>{
+    if(call.path==='/api/state')return response({token:server.token,capabilities:['task_queue','recent_new_files','recent_saved_media','open_folder'],stages:{},
+      job:{...idleJob(),username:'zoe',status:'complete',run_id:'r-1',task_summary:taskSummary('finished','no_progress')},
+      queue:{state:'finished',counts:{finished:2},items:[{id:'1',username:'zoe',state:'finished'}]},
+      recent_new_files_count:0,storage:storageVal});
+    if(call.path==='/api/collections')return response([
+      {...server.manifests.get('zoe'),counts:{posts:5,saved:1,missing:10}},
+      {...server.manifests.get('amy'),counts:{posts:2,saved:20,missing:0}},
+    ]);
+    if(call.path==='/api/recent-saved-media')return response({items:[{handle:'amy',path:'media/pic.jpg',kind:'image',post_id:'7',text:'saved pic',bytes:512,source:'wayback'}],total:1,accounts:[{handle:'amy',count:1}]});
+    if(call.path==='/api/recent-new-files')return response({items:[],total:0,accounts:[]});
+    if(call.path==='/api/open-folder')return response({ok:true,path:'C:\\tmp\\zoe\\media'});
+    if(call.path==='/api/storage/action'&&call.body.operation==='disk_usage'){
+      storageVal={...storageVal,operation:'disk_usage',finished_at:55,message:'统计完成',
+        result:{collections_bytes:2*1024**3,media_bytes:1024**3,raw_bytes:512*1024**2,zip_bytes:0,backup_bytes:1024**3,total_bytes:3*1024**3,files:42}};
+      return response({ok:true,storage:storageVal});
+    }
+  }});
+  await settle();
+  // Sidebar sort by saved puts amy (20 saved) ahead of zoe (1 saved) without extra API calls
+  const callsBeforeSort=app.calls.length;
+  app.get('library-sort').value='saved';await app.get('library-sort').fire('change');
+  assert.match(app.get('library').children[0].textContent,/@amy/);
+  app.get('library-sort').value='missing';await app.get('library-sort').fire('change');
+  assert.match(app.get('library').children[0].textContent,/@zoe/);
+  assert.equal(app.calls.length,callsBeforeSort);
+  // Topbar recent-new-files opens recent-saved-media directly when count=0 and switches back cleanly
+  await app.get('recent-new-files-btn').fire('click');await settle();
+  assert.equal(app.get('new-files-dialog').open,true);
+  assert.equal(app.get('new-files-title').textContent,'最近落盘媒体');
+  assert.equal(app.get('new-files-grid').children.length,1);
+  await app.get('new-files-mode-recent').fire('click');await settle();
+  assert.equal(app.get('new-files-title').textContent,'最近新增文件');
+  assert.equal(app.get('new-files-empty').hidden,false);
+  // Dismiss finished job bar & inline queue clear
+  assert.equal(app.get('queue-clear-inline').hidden,false);
+  await app.get('job-dismiss').fire('click');
+  assert.equal(app.get('job-panel').classList.contains('job-dismissed'),true);
+  await app.get('queue-clear-inline').fire('click');
+  assert.equal(app.posts()[0].path,'/api/queue/clear-finished');
+  // Open local folder & disk usage readout
+  assert.equal(app.get('open-folder-button').hidden,false);
+  await app.get('open-folder-button').fire('click');
+  assert.equal(app.posts()[1].path,'/api/open-folder');
+  assert.equal(app.posts()[1].body.media,true);
+  await app.get('storage-usage').fire('click');
+  assert.equal(app.posts()[2].body.operation,'disk_usage');
+  assert.match(app.get('storage-result').textContent,/3\.00 GiB/);
+});

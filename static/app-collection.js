@@ -38,9 +38,11 @@
       child.hidden = Boolean(q && !haystack.includes(q));
     }
   }
-  async function library() {
-    const sequence = ++state.librarySequence, generation = state.cacheGeneration, items = await api('/api/collections');
-    if (sequence !== state.librarySequence || generation !== state.cacheGeneration) return null;
+  function renderLibraryList() {
+    const items = [...(state.libraryItems || [])], sort = $('library-sort').value || 'recent';
+    if (sort === 'saved') items.sort((a, b) => (b.counts?.saved || 0) - (a.counts?.saved || 0));
+    else if (sort === 'missing') items.sort((a, b) => (b.counts?.missing || 0) - (a.counts?.missing || 0));
+    else if (sort === 'name') items.sort((a, b) => displayName(a.username).localeCompare(displayName(b.username)));
     const list = $('library'); list.replaceChildren();
     if (!items.length) list.append(el('p', 'hint', '整理后的合集会保存在这里。'));
     items.forEach(m => {
@@ -59,6 +61,12 @@
       list.append(b);
     });
     applyLibraryFilter();
+  }
+  async function library() {
+    const sequence = ++state.librarySequence, generation = state.cacheGeneration, items = await api('/api/collections');
+    if (sequence !== state.librarySequence || generation !== state.cacheGeneration) return null;
+    state.libraryItems = items;
+    renderLibraryList();
     return items;
   }
   async function select(handle) {
@@ -133,14 +141,17 @@
     const modal = state.newFilesModal;
     if (!modal) return;
     const {mode, handle, items, total, filter, account, accounts} = modal;
-    const isAll = mode === 'recent';
+    const isAll = mode === 'recent' || mode === 'saved';
     const scoped = isAll && account !== 'all' ? items.filter(it => it.handle === account) : items;
     const images = scoped.filter(it => it.kind !== 'video').length;
     const videos = scoped.filter(it => it.kind === 'video').length;
-    $('new-files-title').textContent = isAll ? '最近新增文件' : `${displayName(handle)} · 本次新增 ${total} 个文件`;
+    $('new-files-mode-bar').hidden = !isAll || !state.supportsRecentSaved;
+    $('new-files-mode-recent').classList.toggle('active', mode === 'recent');
+    $('new-files-mode-saved').classList.toggle('active', mode === 'saved');
+    $('new-files-title').textContent = mode === 'saved' ? '最近落盘媒体' : mode === 'recent' ? '最近新增文件' : `${displayName(handle)} · 本次新增 ${total} 个文件`;
     $('new-files-summary').textContent = items.length
       ? `图片 ${images} · 视频 ${videos}` + (total > items.length ? ` · 当前展示最近 ${items.length} 个` : '')
-      : '后续查询或队列运行下载到新媒体后，会自动汇总展示在这里。';
+      : (mode === 'saved' ? '本地 media 目录暂未发现已下载的媒体文件。' : '后续查询或队列运行下载到新媒体后，会自动汇总展示在这里；也可切换到“最近落盘媒体”查看全库最新保存的文件。');
     const acctSelect = $('new-files-account-filter');
     const showAccountSelect = isAll && Array.isArray(accounts) && accounts.length > 1;
     acctSelect.hidden = !showAccountSelect;
@@ -231,25 +242,33 @@
     renderNewFiles();
     $('new-files-dialog').showModal();
   }
-  async function openRecentNewFiles() {
-    if (!state.supportsRecentNewFiles) return;
-    $('new-files-title').textContent = '最近新增文件';
+  async function loadNewFilesFeed(mode) {
+    const endpoint = mode === 'saved' ? '/api/recent-saved-media' : '/api/recent-new-files';
+    $('new-files-title').textContent = mode === 'saved' ? '最近落盘媒体' : '最近新增文件';
     $('new-files-summary').textContent = '正在读取…';
     $('new-files-grid').replaceChildren();
     $('new-files-empty').hidden = true;
-    $('new-files-dialog').showModal();
+    $('new-files-mode-bar').hidden = !state.supportsRecentSaved;
+    $('new-files-mode-recent').classList.toggle('active', mode === 'recent');
+    $('new-files-mode-saved').classList.toggle('active', mode === 'saved');
+    if (!$('new-files-dialog').open) $('new-files-dialog').showModal();
     try {
-      const data = await api('/api/recent-new-files');
+      const data = await api(endpoint);
       const raw = Array.isArray(data?.items) ? data.items : [];
       const valid = raw.filter(it => it && it.handle && safeMediaUrl(it.handle, it.path));
       const counts = new Map();
       for (const it of valid) counts.set(it.handle, (counts.get(it.handle) || 0) + 1);
       const accounts = [...counts.entries()].map(([h, c]) => ({handle: h, count: c}));
-      state.newFilesModal = {mode: 'recent', handle: '', items: valid, total: Math.max(valid.length, Number(data?.total) || 0), filter: 'all', account: 'all', accounts};
+      state.newFilesModal = {mode, handle: '', items: valid, total: Math.max(valid.length, Number(data?.total) || 0), filter: 'all', account: 'all', accounts};
       renderNewFiles();
     } catch (e) {
-      $('new-files-summary').textContent = '读取新增文件失败：' + e.message;
+      $('new-files-summary').textContent = '读取媒体清单失败：' + e.message;
     }
+  }
+  async function openRecentNewFiles() {
+    if (!state.supportsRecentNewFiles) return;
+    const initialMode = state.recentNewFilesCount === 0 && state.supportsRecentSaved ? 'saved' : 'recent';
+    return loadNewFilesFeed(initialMode);
   }
   async function loadIdentity() {
     const target = state.identityTarget, info = await api('/api/identity/' + encodeURIComponent(target));
@@ -302,6 +321,9 @@
     finally { state.identityBusy = false; try { await loadIdentity(); } catch (e) { $('identity-message').textContent = e.message; } }
   }
   $('library-filter').addEventListener('input', applyLibraryFilter);
+  $('library-sort').addEventListener('change', renderLibraryList);
+  $('new-files-mode-recent').addEventListener('click', () => loadNewFilesFeed('recent'));
+  $('new-files-mode-saved').addEventListener('click', () => loadNewFilesFeed('saved'));
   $('new-files-close').addEventListener('click', () => { $('new-files-dialog').close(); });
   for (const [id, key] of [['new-files-filter-all', 'all'], ['new-files-filter-image', 'image'], ['new-files-filter-video', 'video']]) {
     $(id).addEventListener('click', () => {

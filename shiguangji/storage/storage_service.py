@@ -1,5 +1,6 @@
 """Background storage inspection and cloud-media pilot; polling stays local."""
 from copy import deepcopy
+import os
 from pathlib import Path
 import threading
 import time
@@ -38,7 +39,7 @@ class StorageService:
                     self.compression_stop.set()
                     self.state['message']='正在暂停压缩，等待当前文件完成校验。已完成的结果会保留。'
             return self.snapshot()
-        if operation not in {'preview','cleanup','probe','clear_cache','compress','offload_local'}:raise ValueError('未知空间操作。')
+        if operation not in {'preview','cleanup','probe','clear_cache','compress','offload_local','disk_usage'}:raise ValueError('未知空间操作。')
         if operation=='probe':handle=collection_key(handle)
         with self.lock:
             if self.state['running']:raise ValueError('空间任务正在处理，请等待当前操作结束。')
@@ -72,6 +73,10 @@ class StorageService:
                         freed_gib=result['total_bytes_freed']/(1024**3)
                         message=(f"已核验 {result['collections_verified']} 个网盘恢复包，释放本地空间 {freed_gib:.2f} GiB；"
                                  "帖子记录、数据库保留，浏览时自动从网盘读取。")
+                    elif operation=='disk_usage':
+                        result=self.disk_usage()
+                        total_gib=result['total_bytes']/(1024**3)
+                        message=f"统计完成：本地合集与备份合计占用 {total_gib:.2f} GiB（共 {result['files']} 个文件）。"
                     else:
                         result=self.probe(handle)
                         verified=sum(item['verified'] for item in result['files'])
@@ -113,3 +118,58 @@ class StorageService:
             except (OSError,ValueError,KeyError) as error:
                 results.append({'path':item['path'],'kind':item['kind'],'verified':False,'error':str(error)[:200]})
         return {'username':handle,'files':results,'source':'mount_readback','provider_upload_confirmed':False}
+
+    def disk_usage(self):
+        def walk_bytes(root):
+            total = files = 0
+            if not root.is_dir():
+                return 0, 0
+            stack = [root]
+            while stack:
+                cur = stack.pop()
+                try:
+                    with os.scandir(cur) as entries:
+                        for e in entries:
+                            if e.is_dir(follow_symlinks=False):
+                                stack.append(Path(e.path))
+                            elif e.is_file(follow_symlinks=False):
+                                try:
+                                    total += e.stat(follow_symlinks=False).st_size
+                                    files += 1
+                                except OSError:
+                                    pass
+                except OSError:
+                    continue
+            return total, files
+        self.report('正在统计本地合集与备份占用…')
+        col_bytes = media_bytes = raw_bytes = zip_bytes = col_files = 0
+        try:
+            with os.scandir(self.base) as entries:
+                for e in entries:
+                    p = Path(e.path)
+                    if e.is_file(follow_symlinks=False):
+                        try:
+                            sz = e.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+                        col_bytes += sz
+                        col_files += 1
+                        if e.name.endswith('.zip'):
+                            zip_bytes += sz
+                    elif e.is_dir(follow_symlinks=False):
+                        b, f = walk_bytes(p)
+                        col_bytes += b
+                        col_files += f
+                        mb, _ = walk_bytes(p / 'media')
+                        rb, _ = walk_bytes(p / 'raw')
+                        media_bytes += mb
+                        raw_bytes += rb
+        except OSError:
+            pass
+        backup_dir = self.base.parent / (self.base.name + '-backups')
+        backup_bytes, backup_files = walk_bytes(backup_dir)
+        return {
+            'collections_bytes': col_bytes, 'media_bytes': media_bytes, 'raw_bytes': raw_bytes,
+            'zip_bytes': zip_bytes, 'backup_bytes': backup_bytes,
+            'total_bytes': col_bytes + backup_bytes, 'files': col_files + backup_files,
+        }

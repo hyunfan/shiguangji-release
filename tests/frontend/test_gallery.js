@@ -517,3 +517,25 @@ test('Instagram gallery shows platform, shortcode, source failures and searches 
   assert.match(g.get('error-list').textContent,/Connection timed out/);assert.doesNotMatch(g.get('error-list').textContent,/undefined/);
   g.get('search').value='abc_123';g.get('search').fire('input');assert.equal(articles(g).length,1);
 });
+
+test('media wall view renders saved tiles, opens lightbox and jumps back to timeline post',()=>{
+  const g=createGallery(),data=imageManifest(3);
+  data.posts[1].media=[{kind:'video',status:'saved',path:'media/clip.mp4'}];
+  data.posts[2].media=[];
+  g.show(data);
+  assert.equal(articles(g).length,3);
+  g.get('view-wall').fire('click');
+  assert.equal(g.get('timeline').className,'media-wall');
+  assert.equal(g.get('type-filter').value,'saved');
+  const tiles=g.get('timeline').children.filter(c=>c.className==='wall-tile');
+  assert.equal(tiles.length,2);
+  find(tiles[0],'button').fire('click');
+  assert.equal(g.get('lightbox').open,true);
+  g.get('close-lightbox').fire('click');
+  const jumpBtn=findClass(tiles[1],'text-button wall-jump');
+  assert.match(jumpBtn.textContent,/#999/);
+  jumpBtn.fire('click');
+  assert.equal(g.get('timeline').className,'');
+  assert.equal(g.get('search').value,'999');
+  assert.equal(articles(g).length,1);
+});

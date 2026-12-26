@@ -12,8 +12,8 @@ const StoragePanel = (() => {
     ['storage-demand', 'storage-days', 'storage-versions', 'storage-cache'].forEach(id => $(id).addEventListener('change', () => { dirty = true; }));
     function controls() {
       const busy = pending || Boolean(current?.running) || isBusy();
-      for (const id of ['storage-preview', 'storage-preview-all', 'storage-probe', 'storage-clear', 'storage-confirm', 'storage-compress', 'storage-offload'])
-        $(id).disabled = busy;
+      for (const id of ['storage-preview', 'storage-preview-all', 'storage-probe', 'storage-clear', 'storage-confirm', 'storage-compress', 'storage-offload', 'storage-usage'])
+        if ($(id)) $(id).disabled = busy;
       $('storage-probe').disabled = busy || !getSelected();
       $('storage-compress-pause').disabled = pending || !current?.running || current.operation !== 'compress';
       $('storage-save').disabled = pending || Boolean(current?.running);
@@ -52,6 +52,7 @@ const StoragePanel = (() => {
             cleanup: `实际释放 ${size(result.bytes)}。需要时可重新生成 ZIP。`,
             compress: `本轮无损压缩释放 ${size(result.saved_bytes)}；${result.errors?.length || 0} 项未完成。新网页自动压缩，媒体原件保持不变。`,
             offload_local: `已核验 ${result.collections_verified || 0} 个网盘恢复包，释放本地合集 ${size(result.bytes_freed)}、本地备份缓存 ${size(result.backup_bytes_freed)}（合计 ${size(result.total_bytes_freed)}）。`,
+            disk_usage: `本地合集 ${size(result.collections_bytes)}（其中媒体 ${size(result.media_bytes)}、网页快照 ${size(result.raw_bytes)}、ZIP ${size(result.zip_bytes)}）· 本地备份 ${size(result.backup_bytes)} · 合计 ${size(result.total_bytes)}（${Number(result.files || 0).toLocaleString()} 个文件）。`,
           };
           if (texts[value.operation]) $('storage-result').textContent = texts[value.operation];
           if (value.operation === 'probe') for (const item of result.files) {
@@ -74,9 +75,9 @@ const StoragePanel = (() => {
       });
       if (result) { dirty = false; update(result.storage); }
     });
-    for (const [id, body] of [['storage-preview', {operation: 'preview'}], ['storage-preview-all', {operation: 'preview', all_exports: true}],
+    for (const [id, body] of [['storage-usage', {operation: 'disk_usage'}], ['storage-preview', {operation: 'preview'}], ['storage-preview-all', {operation: 'preview', all_exports: true}],
         ['storage-clear', {operation: 'clear_cache'}], ['storage-compress', {operation: 'compress'}], ['storage-compress-pause', {operation: 'pause_compression'}]])
-      $(id).addEventListener('click', () => send('/api/storage/action', body));
+      $(id)?.addEventListener('click', () => send('/api/storage/action', body));
     $('storage-probe').addEventListener('click', () => { if (getSelected() && !isBusy()) return send('/api/storage/action', {operation: 'probe', username: getSelected()}); });
     const openDialog = (mode, title, desc, label) => {
       dialogMode = mode; $('storage-confirm-title').textContent = title; $('storage-confirm-description').textContent = desc;

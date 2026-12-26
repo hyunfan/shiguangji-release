@@ -4,13 +4,14 @@
 """
 import hashlib
 import json
+import os
 from urllib.parse import parse_qs, urlsplit
 
 from shiguangji.core.app_version import VERSION
 from shiguangji.platforms.platform_accounts import account_info, collection_key as username
 from shiguangji.storage.collection_export import zip_is_current
 from shiguangji.storage.collection_reader import post_page, read_document, read_summary
-from shiguangji.storage.recent_new_files import read_recent_new_files, recent_new_files_count
+from shiguangji.storage.recent_new_files import read_recent_new_files, read_recent_saved_media, recent_new_files_count
 from shiguangji.storage.storage_policy import settings as storage_settings
 from shiguangji.system.reliability import settings as reliability_settings
 from shiguangji.tasks.task_status import collection_summary
@@ -18,7 +19,7 @@ from shiguangji.web.files import STATIC_FILES, collection_file
 
 CAPABILITIES = ["reliability", "repair", "force_recheck", "restart_recovery", "multi_source", "post_discovery",
                 "bounded_batches", "auto_batches", "delete_collection", "prevent_sleep", "account_identity", "task_history"]
-LATER_CAPABILITIES = ['auto_alias_search', 'task_status', 'task_queue', 'instagram', 'post_pagination', 'new_files_viewer', 'recent_new_files']
+LATER_CAPABILITIES = ['auto_alias_search', 'task_status', 'task_queue', 'instagram', 'post_pagination', 'new_files_viewer', 'recent_new_files', 'recent_saved_media']
 
 
 def query(h):
@@ -32,6 +33,8 @@ def state(h, env, path):
         capabilities = list(CAPABILITIES)
         if env.protocol_available(env.ROOT):
             capabilities.append("desktop_launcher")
+        if os.name == "nt" and hasattr(os, "startfile"):
+            capabilities.append("open_folder")
         identity = env.identity_snapshot(tasks.base, tasks.job['username']) if tasks.job.get('username') else {}
         alias = tasks.job.get('alias_discovery', {}) if tasks.job.get('running') and tasks.job.get('stage') == 'identity_search' else identity.get('search') or tasks.job.get('alias_discovery', {})
         job = {**tasks.job, **account_info(tasks.job.get('username','')), 'identity': identity, 'task_summary': tasks.reconcile_summary(env.task_summary(tasks.job, alias=alias))}
@@ -49,6 +52,10 @@ def recent_new_files(h, env, path):
         live_handle = tasks.job.get('username', '') if tasks.job.get('running') else ''
         live_items = list(tasks.job.get('new_files_list') or ())
     return h.json(read_recent_new_files(tasks.base, live_handle=live_handle, live_items=live_items))
+
+
+def recent_saved_media(h, env, path):
+    return h.json(read_recent_saved_media(env.TASKS.base))
 
 
 def cloud_media(h, env, path):
@@ -191,6 +198,7 @@ EXACT = {
     "/api/history": history,
     "/api/collections": collections,
     "/api/recent-new-files": recent_new_files,
+    "/api/recent-saved-media": recent_saved_media,
 }
 # Checked in order after the exact routes; the first matching prefix wins.
 PREFIXES = (

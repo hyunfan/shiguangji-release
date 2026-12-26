@@ -1,6 +1,7 @@
 """POST routes. Each handler is ``handler(env, body)`` and returns ``None`` for
 ``{"ok": true}`` or a ``(payload, status)`` pair.
 """
+import os
 from shiguangji.platforms.platform_accounts import account_input, collection_key as username, is_instagram
 from shiguangji.storage.collection_lock import CollectionBusy, collection_lock
 from shiguangji.platforms.account_identity import Catalog
@@ -159,6 +160,19 @@ def start_or_zip(env, body, zip_only):
             tasks.start(handle, options, zip_only)
 
 
+def open_folder(env, body):
+    if os.name != 'nt' or not hasattr(os, 'startfile'):
+        raise ValueError('当前系统暂不支持直接打开本地文件夹。')
+    base = env.TASKS.base.resolve()
+    handle = username(str(body.get('username', '')))
+    folder = (base / handle).resolve()
+    if folder.parent != base or not folder.is_dir():
+        raise ValueError('未找到该博主的本地合集文件夹。')
+    target = (folder / 'media') if body.get('media') and (folder / 'media').is_dir() else folder
+    os.startfile(str(target))
+    return {'ok': True, 'path': str(target)}, 200
+
+
 ROUTES = {
     '/api/reliability': reliability,
     '/api/storage/settings': storage_settings,
@@ -166,6 +180,7 @@ ROUTES = {
     '/api/cloud-backup': cloud_backup,
     '/api/cloud-backup/sync': cloud_backup_sync,
     '/api/history/retry': history_retry,
+    '/api/open-folder': open_folder,
     '/api/pause': pause,
     '/api/identity': identity,
     '/api/delete': delete,

@@ -7,7 +7,8 @@
   const checkLabels = {saved: '已恢复', found: '找到媒体线索', not_found: '本次未找到', no_media: '未提供媒体', failed: '请求或读取失败', unavailable: '暂不可用', rate_limited: '请求受限', restricted: '存在访问限制', unsupported: '暂不支持', mismatch: '帖子身份不匹配', pending: '等待检查', unknown: '未确认'};
   let data = null, prefix = '', shown = 40, signature = '', remote = null, remoteTotal = 0, pageSequence = 0, pageBusy = false;
   const cards = new Map(), headings = new Map(), filterIds = ['search', 'type-filter', 'month-filter', 'sort'];
-  let restore = null, images = [], imageKey = '', imageVersion = '';
+  let restore = null, images = [], imageKey = '', imageVersion = '', viewMode = 'timeline';
+  try { if (localStorage.getItem('wayback-view-mode') === 'wall') viewMode = 'wall'; } catch {}
   const node = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
   const detailsBox = (cls, summary, ...items) => { const d = node('details', cls); d.append(node('summary', '', summary), ...items.filter(Boolean)); return d; };
   function remember() {
@@ -208,8 +209,53 @@
     if (caps.length) foot.append(link('查看存档 ↗', caps[0].archive_url), detailsBox('captures', `${caps.length} 份来源快照`, ...caps.map(c => link(`${c.timestamp.slice(0, 4)}-${c.timestamp.slice(4, 6)}-${c.timestamp.slice(6, 8)} ${c.timestamp.slice(8, 10)}:${c.timestamp.slice(10, 12)} UTC`, c.archive_url))));
     article.append(foot); return article;
   }
+  function updateViewButtons() {
+    const tl = $('view-timeline'), wl = $('view-wall');
+    if (tl) tl.className = 'secondary small' + (viewMode === 'timeline' ? ' active' : '');
+    if (wl) wl.className = 'secondary small' + (viewMode === 'wall' ? ' active' : '');
+  }
+  function setViewMode(mode, focusPostId = '') {
+    viewMode = mode === 'wall' ? 'wall' : 'timeline';
+    try { localStorage.setItem('wayback-view-mode', viewMode); } catch {}
+    updateViewButtons();
+    if (viewMode === 'wall' && $('type-filter') && $('type-filter').value === 'all') {
+      $('type-filter').value = 'saved';
+      shown = 40;
+      if (remote) { loadPage(false); return; }
+    }
+    if (focusPostId && $('search')) {
+      $('search').value = focusPostId;
+      shown = 40;
+      if (remote) { loadPage(false); return; }
+    }
+    render();
+    remember();
+  }
+  function wallTile(p, variants) {
+    const m = variants[0], tile = node('div', 'wall-tile'), media = node('div', 'wall-media'), src = localPath(m.path);
+    if (m.kind === 'video') {
+      const video = node('video'); video.controls = true; video.preload = 'metadata'; video.playsInline = true;
+      mediaError(video, media, 'video'); media.append(video); video.src = src;
+      media.append(node('span', 'new-file-badge', '视频'));
+    } else {
+      const b = node('button', 'image-button'); b.type = 'button'; b.setAttribute('aria-label', isVideoCover(m) ? '放大视频封面' : '放大图片');
+      const img = node('img'); img.loading = 'lazy'; img.alt = `@${p.username} 的${isVideoCover(m) ? '视频封面' : '存档图片'}`;
+      b.append(img); b.addEventListener('click', () => openImage(mediaKey(p, m))); mediaError(img, media, 'image', b); media.append(b); img.src = src;
+      if (isVideoCover(m)) media.append(node('span', 'new-file-badge', '视频封面'));
+    }
+    media.append(downloadLink(m));
+    const cap = node('div', 'wall-caption');
+    cap.append(node('span', '', p.created_at ? p.created_at.slice(0, 10) : '日期未知'));
+    const jump = node('button', 'text-button wall-jump', '#' + postLabel(p));
+    jump.type = 'button';
+    jump.addEventListener('click', () => setViewMode('timeline', postLabel(p)));
+    cap.append(jump);
+    tile.append(media, cap);
+    return tile;
+  }
   function render() {
     if (!data) return;
+    updateViewButtons();
     const q = $('search').value.trim().toLowerCase(), type = $('type-filter').value, mo = $('month-filter').value, asc = $('sort').value === 'asc';
     const posts = data.posts.filter(p => (!q || ((p.text || '') + ' ' + p.id + ' ' + (p.shortcode || '')).toLowerCase().includes(q)) && (mo === 'all' || month(p) === mo) &&
       (type === 'all' || (type === 'saved' && p.media.some(isSaved)) || (type === 'saved-video' && p.media.some(m => isSaved(m) && m.kind === 'video')) || (type === 'text' && !p.media.length) ||
@@ -218,7 +264,19 @@
     images = posts.flatMap(p => p.media.filter(m => m.kind === 'image' && isSaved(m)).map(m => ({key: mediaKey(p, m), post: p, media: m})));
     if ($('lightbox').open) updateImage(false);
     $('result-count').textContent = remote ? `${remoteTotal.toLocaleString()} 条帖子 · 已载入 ${posts.length.toLocaleString()} 条` : `${posts.length.toLocaleString()} 条帖子`;
-    const container = $('timeline'), desired = [], visible = new Set(); let current = '';
+    const container = $('timeline');
+    container.className = viewMode === 'wall' ? 'media-wall' : '';
+    if (viewMode === 'wall') {
+      const tiles = [];
+      for (const p of posts.slice(0, shown)) {
+        for (const variants of savedGroups(p.media)) tiles.push(wallTile(p, variants));
+      }
+      if (!tiles.length) tiles.push(node('div', 'empty-results', posts.length ? '当前已加载的帖子没有可展示的已下载图片或视频；可点击下方加载更多或切换“仅已下载媒体”。' : '没有符合筛选条件的已下载媒体。'));
+      container.replaceChildren(...tiles);
+      $('load-more').hidden = remote ? posts.length >= remoteTotal : posts.length <= shown;
+      return;
+    }
+    const desired = [], visible = new Set(); let current = '';
     for (const p of posts.slice(0, shown)) {
       const m = month(p); if (m !== current) { if (!headings.has(m)) headings.set(m, node('h2', 'month-heading', m === 'unknown' ? '日期未知' : m.replace('-', ' 年 ') + ' 月')); desired.push(headings.get(m)); current = m; }
       const key = visualKey(p), cached = cards.get(p.id);
@@ -341,6 +399,8 @@
     } finally { if (sequence === pageSequence) { pageBusy = false; $('load-more').disabled = false; } }
   }
   for (const id of filterIds) $(id).addEventListener(id === 'search' ? 'input' : 'change', () => { shown = 40; if (remote) loadPage(false); else render(); remember(); });
+  $('view-timeline')?.addEventListener('click', () => setViewMode('timeline'));
+  $('view-wall')?.addEventListener('click', () => setViewMode('wall'));
   $('load-more').addEventListener('click', () => { if (remote) { loadPage(true); return; } shown += 40; render(); remember(); });
   $('close-lightbox').addEventListener('click', () => $('lightbox').close());
   $('previous-image').addEventListener('click', () => stepImage(-1));

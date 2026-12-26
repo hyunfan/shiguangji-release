@@ -74,7 +74,10 @@
     const items = queue?.items || [], counts = queue?.counts || {},
       pending = (counts.pending || 0) + (counts.paused || 0), active = items.find(i => i.state === 'running');
     $('queue-panel').hidden = !state.supportsQueue || (!items.length && !queue?.error);
-    $('queue-panel').classList.toggle('queue-finished', queue?.state === 'finished' && !queue?.error);
+    const isFinished = queue?.state === 'finished' && !queue?.error;
+    $('queue-panel').classList.toggle('queue-finished', isFinished);
+    $('queue-clear-inline').hidden = !isFinished || !(counts.finished || counts.failed);
+    $('queue-clear-inline').disabled = locked;
     const waitingRetry = queue?.state === 'running' && !active && queue.next_retry_at;
     $('queue-title').textContent = waitingRetry ? '等待自动重试'
       : ({idle: '归档队列', running: active ? '队列正在归档' : '队列等待当前任务结束', paused: '队列已暂停', finished: '队列已结束'}[queue?.state] || '归档队列');
@@ -114,11 +117,16 @@
     $('repair-button').disabled = j.running || state.actionPending || !state.selected || state.selectedPosts === 0 || !state.supportsRepair;
     $('rebuild-zip').disabled = j.running || state.actionPending;
     $('job-panel').hidden = j.status === 'idle';
+    const jobKey = `${j.run_id || ''}|${j.username || ''}|${j.status || ''}|${j.finished_at || ''}`;
     if (j.run_id && j.run_id !== state.jobRunId) { state.jobRunId = j.run_id; state.jobExpanded = false; }
+    if (j.running) state.jobDismissKey = '';
+    $('job-panel').classList.toggle('job-dismissed', !j.running && Boolean(state.jobDismissKey) && state.jobDismissKey === jobKey);
     const compactJob = !j.running && j.status !== 'failed' && !state.jobExpanded;
     $('job-panel').classList.toggle('job-compact', compactJob);
     $('job-expand-toggle').hidden = Boolean(j.running || j.status === 'failed');
     $('job-expand-toggle').textContent = state.jobExpanded ? '收起 ▴' : '展开详情 ▾';
+    $('job-dismiss').hidden = Boolean(j.running);
+    $('job-dismiss')._jobKey = jobKey;
     $('job-title').textContent = `${j.username ? displayName(j.username) + ' · ' : ''}${j.running ? (s.stages[j.stage] || '正在整理') : resultStatus(j)}`;
     const newFiles = Array.isArray(j.new_files_list) ? j.new_files_list : [];
     const newTotal = Math.max(newFiles.length, Number(j.new_files_total) || 0);

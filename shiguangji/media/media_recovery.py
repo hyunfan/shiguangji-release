@@ -104,6 +104,7 @@ class RecoveryEngine:
         self.http = http or SourceClient(collector.stop, collector.log, collector.options.get('proxy', ''), budget=getattr(collector, 'budget', None))
         if http is None:
             self.http.retry_policy = getattr(collector, 'retry_policy', None)
+        self._uses_default_discover = discover is None
         if discover is None:
             from shiguangji.sources.public_sources import discover
         self.discover = discover
@@ -118,6 +119,8 @@ class RecoveryEngine:
         self.local_candidates, self.player_entries, self.video_entry_cache = {}, {}, {}
         self.archived_meta_cache, self.wayback_media_cache, self.hls_candidates = {}, {}, {}
         self.archived_requests = self.archived_failures = 0
+        self.live_mirror_dead_streak = 0
+        self.live_mirror_disabled = False
         if archived_sources is None:
             from shiguangji.sources.archived_sources import ArchivedSources
             archived_sources = ArchivedSources(self.archived_read, self.http.check, collector.log)
@@ -618,10 +621,24 @@ class RecoveryEngine:
                         continue
                     if m['kind'] == 'video' or m.get('reference_only') or (m['kind'] == 'image' and not is_cover(m)):
                         if discovered is None:
-                            previous_reports = dict(p.get('source_checks', {}))
-                            discovered = self.hls_candidates[p['id']] = self.discover(
-                                p, self.http.fetch, self.http.check, self.c.log, enable_mirrors=self.c.options.get('public_mirrors', True))
-                            current_reports = {s: r for s, r in p.get('source_checks', {}).items() if r is not previous_reports.get(s)}
+                            if self.live_mirror_disabled:
+                                discovered = self.hls_candidates[p['id']] = []
+                            else:
+                                previous_reports = dict(p.get('source_checks', {}))
+                                kwargs = {'enable_mirrors': self.c.options.get('public_mirrors', True)}
+                                if self._uses_default_discover:
+                                    kwargs['fast_stop'] = True
+                                discovered = self.hls_candidates[p['id']] = self.discover(
+                                    p, self.http.fetch, self.http.check, self.c.log, **kwargs)
+                                current_reports = {s: r for s, r in p.get('source_checks', {}).items() if r is not previous_reports.get(s)}
+                                statuses = {r.get('status') for r in current_reports.values() if isinstance(r, dict)}
+                                if discovered or statuses & {'found', 'no_media'}:
+                                    self.live_mirror_dead_streak = 0
+                                elif 'not_found' in statuses and statuses <= {'not_found', 'unavailable', 'restricted'}:
+                                    self.live_mirror_dead_streak += 1
+                                    if self.live_mirror_dead_streak >= 8:
+                                        self.live_mirror_disabled = True
+                                        self.c.log("现网公开接口连续 8 条帖子均已失效，本批后续直接优先检索 Wayback 与 Common Crawl 历史存档。")
                         self._record_public_reports(m, current_reports)
                         cands = [(u, it.get('evidence_url', '')) for it in discovered if related(m, it) for u in it['urls']]
                         if self.direct(p, m, cands, post_attempted):
