@@ -374,3 +374,103 @@ class ArchivedSources:
                 break
         report["status"] = "found" if found else "failed" if any(x["status"] == "failed" for x in report["queries"]) else "not_found"
         return list(found.values())
+
+    def discover_post(self, post, max_queries=4):
+        """Recover text and all owned photo/video media for a link-only post from Wayback embeds."""
+        pid, handle = str(post.get("id", "")), str(post.get("username", "")).lower()
+        if post.get("content_reason") == "restricted":
+            return "", []
+        order = {"syndication": 0, "fxtwitter": 1, "vxtwitter": 2, "statuses_show": 3, "tweets_json": 4}
+        plans = sorted([p for p in query_plans(post) if p["kind"] in order], key=lambda p: order[p["kind"]])
+        found_text, found_items = "", {}
+        for plan in plans[:max_queries]:
+            self.check()
+            query_url = CDX + "?" + urlencode({"url": plan["url"], "matchType": plan["match"],
+                                               "fl": "timestamp,original,mimetype,statuscode,digest",
+                                               "filter": "statuscode:(200|-)", "collapse": "digest",
+                                               "limit": "10", "gzip": "false"})
+            try:
+                raw, _ = self._read(query_url, INDEX_LIMIT)
+                rows = []
+                for line in raw.splitlines()[:11]:
+                    if not (parts := line.split()) or len(parts) != 5 or not re.fullmatch(r"[0-9]{14}", parts[0]):
+                        continue
+                    timestamp, original, _, status, _ = parts
+                    if status in {"200", "-"} and _same_endpoint(plan, original, pid, handle):
+                        rows.append((timestamp, original))
+                for timestamp, original in rows[-1:]:
+                    self.check()
+                    evidence = f"https://web.archive.org/web/{timestamp}id_/{original}"
+                    body, final = self._read(evidence, PAGE_LIMIT)
+                    if not _same_endpoint(plan, original_url(final), pid, handle):
+                        continue
+                    text, items, st = _extract_post_snapshot(body, plan["kind"], post)
+                    if st == "restricted":
+                        return "", []
+                    if text and not found_text:
+                        found_text = text
+                    for item in items:
+                        if item["key"] in found_items:
+                            found_items[item["key"]]["urls"] = list(dict.fromkeys(found_items[item["key"]]["urls"] + item["urls"]))
+                        else:
+                            found_items[item["key"]] = {**item, "source": "wayback_public_embed",
+                                                        "evidence_url": final, "captured_at": timestamp}
+            except Exception as error:
+                if type(error).__name__ in {"Cancelled", "CancelledError"} or getattr(error, "batch_stop", False):
+                    raise
+                self.check()
+            if found_text and found_items:
+                break
+        return found_text, list(found_items.values())
+
+
+def _extract_post_snapshot(raw, kind, post):
+    """Extract verified text + all owned media (photos + videos) from an archived embed JSON."""
+    pid, handle = str(post["id"]), post["username"].lower()
+    try:
+        data = _parse_json(raw)
+    except (ValueError, RecursionError):
+        return "", [], "invalid_metadata"
+    if not isinstance(data, dict):
+        return "", [], "invalid_metadata"
+    if _restricted(data):
+        return "", [], "restricted"
+    text, items = "", []
+    if kind in {"syndication", "tweets_json", "statuses_show"}:
+        for tweet in _tweet_objects(data, pid):
+            if _restricted(tweet):
+                return "", [], "restricted"
+            if not author_matches(post, tweet.get("user") or tweet.get("author") or {}):
+                continue
+            cand = tweet.get("full_text") or tweet.get("text")
+            if isinstance(cand, str) and cand.strip() and not text:
+                text = cand.strip()
+            normalized = dict(tweet)
+            if not normalized.get("mediaDetails"):
+                entities = normalized.get("extended_entities") or normalized.get("entities") or {}
+                if isinstance(entities, dict):
+                    normalized["mediaDetails"] = entities.get("media", [])
+            for key in ("mediaDetails", "video", "photos"):
+                if key in normalized:
+                    normalized[key] = _normalize_media(normalized[key])
+            items.extend(_items(normalized, "syndication", pid, handle))
+    elif kind == "fxtwitter":
+        tweet = data.get("tweet") if isinstance(data.get("tweet"), dict) else {}
+        if _restricted(tweet):
+            return "", [], "restricted"
+        author = tweet.get("author") if isinstance(tweet.get("author"), dict) else {}
+        if str(tweet.get("id_str") or tweet.get("id") or "") == pid and author_matches(post, author):
+            cand = tweet.get("text")
+            if isinstance(cand, str) and cand.strip():
+                text = cand.strip()
+            items.extend(_items(_normalize_media(tweet), "fxtwitter", pid, handle))
+    elif kind == "vxtwitter":
+        author = {"screen_name": data.get("user_screen_name")}
+        if str(data.get("tweetID") or "") == pid and author_matches(post, author):
+            cand = data.get("text")
+            if isinstance(cand, str) and cand.strip():
+                text = cand.strip()
+            entries = ([e for e in data.get("media_extended", []) if isinstance(e, dict)] if isinstance(data.get("media_extended"), list) else [])
+            entries += [{"url": u} for u in (data.get("mediaURLs") if isinstance(data.get("mediaURLs"), list) else []) if isinstance(u, str)]
+            items.extend(_items({"media": {"all": _normalize_media(entries)}}, "vxtwitter", pid, handle))
+    return text, items, "found" if (text or items) else "not_found"

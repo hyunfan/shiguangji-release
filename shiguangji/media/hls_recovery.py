@@ -196,16 +196,21 @@ def _playlist_variants(urls):
     return list(dict.fromkeys(expanded))
 
 
-def _iter_playlists(collector, cache, urls, anchor):
+def _iter_playlists(collector, cache, urls, anchor, *, allow_live=True, allow_wayback=True):
     last = None
     yielded = 0
-    for url in _playlist_variants(urls)[:5]:
-        try:
-            playlist = parse_playlist(cache.fetch(url, 1024 ** 2, '')[0], url)
-            yielded += 1
-            yield url, '', playlist
-        except ArchiveError as error:
-            last = error
+    if allow_live:
+        for url in _playlist_variants(urls)[:5]:
+            try:
+                playlist = parse_playlist(cache.fetch(url, 1024 ** 2, '')[0], url)
+                yielded += 1
+                yield url, '', playlist
+            except ArchiveError as error:
+                last = error
+    if not allow_wayback:
+        if not yielded:
+            raise last or ArchiveError('现网没有可读取的 HLS 播放列表。')
+        return
     seen_wb = set()
     for records in collector.client.cdx(anchor):
         for row in list(records[:5]):
@@ -318,7 +323,7 @@ def _merge_and_publish(collector, ffmpeg, ffprobe, local_playlists, expected, de
         temporary.unlink(missing_ok=True)
 
 
-def recover(collector, http, post, item, destination, max_bytes):
+def recover(collector, http, post, item, destination, max_bytes, *, allow_live=True, allow_wayback=True):
     ffmpeg, ffprobe = binary('ffmpeg'), binary('ffprobe')
     urls = list(dict.fromkeys(u for u in item['urls'] if '.m3u8' in urlsplit(u).path))
     if not urls:
@@ -327,7 +332,7 @@ def recover(collector, http, post, item, destination, max_bytes):
     asset(anchor)
     cache = _SegmentCache(collector, http, anchor)
     last_error = None
-    for url, stamp, playlist in _iter_playlists(collector, cache, urls, anchor):
+    for url, stamp, playlist in _iter_playlists(collector, cache, urls, anchor, allow_live=allow_live, allow_wayback=allow_wayback):
         try:
             total, sources, local_playlists, expected = _write_tracks(collector, cache, url, stamp, playlist, max_bytes or 512 * 1024 ** 2)
             final, sha, duration = _merge_and_publish(collector, ffmpeg, ffprobe, local_playlists, expected, destination, total)

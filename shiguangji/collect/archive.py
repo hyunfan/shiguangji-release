@@ -458,7 +458,7 @@ class Collector:
             self.log(f"复用 24 小时内的空索引检查：{self.run_info['cached_missing']} 项暂不重复请求；可勾选“重新检查暂无存档项”立即复查。")
         pending_posts = [p for p in posts if any(m["key"] not in saved and not self.cached(p, m) for m in p["media"])]
         self.progress(completed=0, total=len(pending_posts))
-        failed_cache, cdx_cache = {}, {}
+        failed_cache, failed_videos, cdx_cache = {}, {}, {}
         for number, p in enumerate(pending_posts, 1):
             self.client.check()
             if not self.retry_policy.host_allowed("web.archive.org"):
@@ -478,6 +478,10 @@ class Collector:
                 if m["key"] in failed_cache:
                     m.update(failed_cache[m["key"]], checked_context=media_context(p, m))
                     continue
+                vid_id, vid_conflict = video_identity(m) if m.get("kind") == "video" else ("", False)
+                if vid_id and not vid_conflict and vid_id in failed_videos:
+                    m.update(failed_videos[vid_id], checked_context=media_context(p, m))
+                    continue
                 if m["kind"] == "hls":
                     ts = m.get("hint_timestamp") or next((c["timestamp"] for c in p["captures"]), "*")
                     m.update(status="link_only", error="发现 HLS 播放列表，多源恢复阶段将检查并合并完整分片。",
@@ -485,7 +489,7 @@ class Collector:
                     continue
                 if not self.retry_policy.host_allowed("web.archive.org"):
                     break
-                self.download_media_item(p, m, saved, failed_cache, max_bytes, cdx_cache)
+                self.download_media_item(p, m, saved, failed_cache, max_bytes, cdx_cache, failed_videos)
                 self.store.save_post(p)
             self.store.save_post(p)
             self.progress(completed=number, total=len(pending_posts))
@@ -524,7 +528,7 @@ class Collector:
                 else 2)
         return (tier, record.get("timestamp", ""))
 
-    def download_media_item(self, p, m, saved, failed_cache, max_bytes, cdx_cache=None):
+    def download_media_item(self, p, m, saved, failed_cache, max_bytes, cdx_cache=None, failed_videos=None):
         timestamps = sorted({c["timestamp"] for c in p["captures"]}, reverse=True)
         if m.get("hint_timestamp"):
             timestamps = list(dict.fromkeys([m["hint_timestamp"]] + timestamps))
@@ -533,7 +537,7 @@ class Collector:
         if not success:
             success, indexed = self.download_indexed_variant(m, attempt, cdx_cache)
         if not success:
-            self.record_media_failure(p, m, timestamps, attempt.failures, indexed, failed_cache)
+            self.record_media_failure(p, m, timestamps, attempt.failures, indexed, failed_cache, failed_videos)
 
     def download_indexed_variant(self, m, attempt, cdx_cache=None):
         prefixes, indexed = list(dict.fromkeys(filter(None, [media_search_prefix(m), video_search_prefix(m)]))), False
@@ -553,15 +557,25 @@ class Collector:
                     indexed = True
                     rank = self._variant_rank if m.get("kind") == "video" else self._image_variant_rank
                     ordered = sorted(matched, key=rank, reverse=True)
+                    net_errors = 0
                     for r in ordered[:12]:
+                        if not self.retry_policy.host_allowed("web.archive.org"):
+                            break
+                        before = len(attempt.failures)
                         if attempt(replay(r["timestamp"], r["original"])):
                             return True, indexed
+                        if len(attempt.failures) > before and attempt.failures[-1][0] == "network":
+                            net_errors += 1
+                            if net_errors >= 3:
+                                break
+                        else:
+                            net_errors = 0
             except ArchiveError as e:
                 attempt.failures.append((failure_kind(e), str(e)))
                 return False, None
         return False, indexed
 
-    def record_media_failure(self, p, m, timestamps, failures, indexed, failed_cache):
+    def record_media_failure(self, p, m, timestamps, failures, indexed, failed_cache, failed_videos=None):
         uncertain = [entry for entry in failures if entry[0] != 'not_found']
         failure, reason = uncertain[-1] if uncertain else failures[-1] if failures else ('not_found', "没有找到可下载的媒体存档。")
         category = "not_indexed" if indexed is False and failure == "not_found" else failure
@@ -570,7 +584,12 @@ class Collector:
         m.update(status="failed", path="", error=reason, error_kind=category, checked_at=now(),
                  checked_context=media_context(p, m),
                  archive_url=replay(timestamps[0], m["urls"][0], raw=False) if timestamps else "")
-        failed_cache[m["key"]] = {k: m[k] for k in ("status", "path", "error", "error_kind", "checked_at", "archive_url")}
+        snapshot = {k: m[k] for k in ("status", "path", "error", "error_kind", "checked_at", "archive_url")}
+        failed_cache[m["key"]] = snapshot
+        if failed_videos is not None and category == "not_indexed" and m.get("kind") == "video":
+            vid_id, vid_conflict = video_identity(m)
+            if vid_id and not vid_conflict:
+                failed_videos[vid_id] = snapshot
 
     def saved_file_valid(self, m):
         return saved_file_valid(self.folder, m, self.client.check)

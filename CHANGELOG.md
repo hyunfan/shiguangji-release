@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.33.0 · 2026-12-26
+
+- HLS 双阶段分流与分窗调度：`hls_recovery.recover()` 新增 `allow_live` / `allow_wayback` 分流开关；`RecoveryEngine` 第 1 阶段仅执行现网快路径（本地/现网 MP4 与现网 HLS），不再在快速阶段被 Wayback CDX 503 拖慢 50 秒/条，第 2 阶段按 Wayback MP4 → Wayback HLS → Common Crawl MP4 深度兜底；按每批 24 条帖子分窗交替执行第 1 / 第 2 阶段，避免死链账号在全量现网扫描时耗尽时间与请求预算、饿死历史归档恢复（恢复策略升级至 v5）。
+- 消除多码率 404 冷却误伤与无效探测：`RetryPolicy.check()` 透传单 URL 缓存的明确 `404`/`410`/`403` 状态码，不再将缓存缺失误判为网络错误；`RecoveryEngine` 在同帖全部媒体间共享已探测 URL 记录，彻底消除高码率 404 后低码率秒触发 24h `请求暂缓` 并污染可重试计数的问题；`fxtwitter` / `syndication` / `vxtwitter` 任一来源明确返回 `not_found` 等确定结果时，另一来源的 `403` 或非 JSON 错误页不再导致无限重试；`pbs.twimg.com` 非原始扩展格式改为单次 404 剪枝（减少 33% 死链请求）。
+- `link_only` 缺失帖历史嵌入补全：`ArchivedSources.discover_post()` 与 `post_recovery.py` 在现网公开接口查无结果时，自动检索 Wayback 历史 `syndication`、`api.fxtwitter.com`、`api.vxtwitter.com` 与 `statuses/show.json` 归档，为已删号/缺失快照帖子同步补回正文与全部照片/视频链接。
+- Wayback 批量下载去重与止损：`Collector.download_media()` 对同一视频 ID 已确认 `not_indexed` 的多码率变体跳过重复 CDX/下载，且单项索引下载连续 3 次网络瞬时失败立即止损，避免单帖在 Wayback 503 抖动下卡住整批 3 分钟无新增超时；`media_search_prefix()` 同步支持旧版 `p.twimg.com` 去后缀检索。
+
 ## 1.32.0 · 2026-12-26
 
 - 快照解析与全量媒体发现增强：`extractor.py` 新增验证容器内的 CSS `background-image:url(...)` 提取（补齐旧版时间线 `PlayableMedia-player` 视频封面与网页背景图，仍严格排除引用帖与头像/横幅）、`card`/`unified_card` 自有媒体与视频变体提取、`twitter:image0..3` / `og:image:url` / `og:image:secure_url` 多图元数据提取，以及 API v2 `entities.urls[*].media_key` 补充；`instagram_extract.py` 改为按最高分辨率降序排列候选图/视频并补齐扩展 meta；升级 `PARSER_CACHE_VERSION = 6`，续传时自动重解析本地快照零网络发掘新增媒体。

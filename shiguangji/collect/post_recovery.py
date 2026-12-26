@@ -12,12 +12,12 @@ def recent_check(post, force=False):
     checks=post.get('source_checks',{})
     reports=list(checks.values()) if isinstance(checks,dict) else []
     if not reports:return False
-    primary=checks.get('syndication',{}) if isinstance(checks,dict) else {}
-    primary_definitive=primary.get('status') in {'not_found','no_media','found','restricted'}
+    definitive = [checks[s] for s in ('syndication', 'fxtwitter', 'vxtwitter')
+                  if isinstance(checks, dict) and checks.get(s, {}).get('status') in {'not_found', 'no_media', 'found', 'restricted'}]
     # Failed/deferred primary sources remain retryable; a secondary mirror's non-JSON
-    # error page on an already confirmed deleted tweet must not defeat 24h caching.
-    relevant=[primary] if primary_definitive else reports
-    if any(r.get('status') in {'unavailable','rate_limited','pending'} for r in relevant):return False
+    # error page (or syndication 403 when fxtwitter confirmed 404) must not defeat 24h caching.
+    relevant = definitive if definitive else reports
+    if any(r.get('status') in {'unavailable', 'rate_limited', 'pending'} for r in relevant):return False
     try:
         # Media discovery shares source_checks and can refresh it independently.
         # It must not extend the lifetime of an older text-only lookup.
@@ -39,6 +39,13 @@ def recover_posts(collector):
     start=time.monotonic()
     total=min(12,len(candidates))
     collector.progress(stage='content',completed=0,total=total)
+    from shiguangji.sources.archived_sources import ArchivedSources
+    archived_embeds = None
+    if hasattr(collector, 'client') and hasattr(collector.client, 'text_with_meta'):
+        archived_embeds = ArchivedSources(
+            lambda url, limit: collector.client.text_with_meta(url, limit=limit),
+            http.check, collector.log, max_queries=4, max_captures=1,
+        )
     for post in candidates:
         if report['checked']>=12 or time.monotonic()-start>=90:break
         http.check();collector.visit_post('content',post)
@@ -47,6 +54,14 @@ def recover_posts(collector):
             items=discover(post,http.fetch,http.check,collector.log,
                            enable_mirrors=collector.options.get('public_mirrors',True),recover_text=True)
             fresh=blank_post(post['id'],post['username']);fresh['media']=items
+            if (not post.get('text') and not items and post.get('content_reason') != 'restricted'
+                    and archived_embeds is not None
+                    and (not getattr(collector, 'retry_policy', None) or collector.retry_policy.host_allowed('web.archive.org'))):
+                arch_text, arch_items = archived_embeds.discover_post(post, max_queries=4)
+                if arch_text:
+                    fresh['text'], fresh['text_source'] = arch_text, 'json'
+                if arch_items:
+                    fresh['media'] = list(fresh['media']) + arch_items
             post=merge_post(post,fresh)
             report['checked']+=1
             report['text_recovered']+=int(bool(post.get('text')))

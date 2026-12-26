@@ -74,7 +74,7 @@ class SourceClient(CancellableClient):
             try:
                 self.retry_policy.check(url)
             except DeferredRequest as error:
-                raise SourceError(str(error), request_sent=False) from error
+                raise SourceError(str(error), getattr(error, 'status', 0), request_sent=False) from error
         supplied = dict(headers or {})
         if any(k.lower() not in {'range', 'accept', 'accept-encoding'} or (k.lower() == 'accept-encoding' and v != 'identity')
                for k, v in supplied.items()):

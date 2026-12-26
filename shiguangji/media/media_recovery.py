@@ -113,7 +113,7 @@ class RecoveryEngine:
         self.cc = common_crawl
         self.max_bytes = int(collector.options.get('max_media_mb', 512)) * 1024 * 1024
         self.stats = {'recovered': 0, 'cached': 0, 'checked': 0, 'requests': 0}
-        self.policy = json.dumps([4, bool(collector.options.get('common_crawl', True)),
+        self.policy = json.dumps([5, bool(collector.options.get('common_crawl', True)),
                                   bool(collector.options.get('public_mirrors', True)), collector.options.get('cc_indexes', 6)])
         self.local_candidates, self.player_entries, self.video_entry_cache = {}, {}, {}
         self.archived_meta_cache, self.wayback_media_cache, self.hls_candidates = {}, {}, {}
@@ -204,13 +204,21 @@ class RecoveryEngine:
                 attempted.setdefault(url, None)
             return False
         if all(url in attempted for url in unique):
+            prev = [attempted[url] for url in unique if attempted.get(url) is not None]
+            if prev and not any(c.get('source') == 'live_cdn' for c in m.get('recovery_checks', [])):
+                retryable = any(getattr(e, 'status', 0) not in {403, 404, 410} for e in prev)
+                denied = not retryable and any(getattr(e, 'status', 0) == 403 for e in prev)
+                self.record(m, 'live_cdn', 'failed' if retryable else 'access_denied' if denied else 'not_found',
+                            prev[-1], variants_checked=len(prev), context=context)
             return False
+        primary_fmt = _image_stem_and_fmt(next(iter(unique)))[1]
         dead_fmt_checks, forbidden_stem_checks = {}, {}
         for url, evidence in unique.items():
             if url in attempted:
                 continue
             stem, fmt = _image_stem_and_fmt(url)
-            if stem and (forbidden_stem_checks.get(stem, 0) >= 2 or (fmt and dead_fmt_checks.get((stem, fmt), 0) >= 2)):
+            fmt_cap = 2 if (not primary_fmt or fmt == primary_fmt) else 1
+            if stem and (forbidden_stem_checks.get(stem, 0) >= 2 or (fmt and dead_fmt_checks.get((stem, fmt), 0) >= fmt_cap)):
                 attempted[url] = attempted.get(url)
                 continue
             try:
@@ -498,31 +506,33 @@ class RecoveryEngine:
         self.c.run_info['multi_source'] = dict(self.stats)
         self.c.checkpoint('running')
 
-    def hls(self, p, m, attempted=None):
+    def hls(self, p, m, attempted=None, *, allow_live=True, allow_wayback=True):
         from shiguangji.media.hls_recovery import recover
         if self._reuse_sibling_video(p, m):
             return True
         def _try_direct(target, cands):
             return self.direct(p, target, cands) if attempted is None else self.direct(p, target, cands, attempted)
-        if local := self.local_candidates.get(m['key'], []):
-            target = {**m, 'kind': 'video'}
-            if _try_direct(target, local):
-                m.update(target)
-                return True
-        identity, conflict = asset_video_identity(m)
-        if identity and not conflict and p.get('content_reason') != 'restricted':
-            if p['id'] not in self.hls_candidates:
-                self.hls_candidates[p['id']] = self.discover(p, self.http.fetch, self.http.check, self.c.log,
-                                                             enable_mirrors=self.c.options.get('public_mirrors', True))
-            candidates = [(u, item.get('evidence_url', '')) for item in self.hls_candidates[p['id']]
-                          if item['kind'] == 'video' and asset_video_identity(item) == (identity, False) for u in item['urls']]
-            if candidates:
+        if allow_live:
+            if local := self.local_candidates.get(m['key'], []):
                 target = {**m, 'kind': 'video'}
-                if _try_direct(target, candidates):
+                if _try_direct(target, local):
                     m.update(target)
                     return True
+            identity, conflict = asset_video_identity(m)
+            if identity and not conflict and p.get('content_reason') != 'restricted':
+                if p['id'] not in self.hls_candidates:
+                    self.hls_candidates[p['id']] = self.discover(p, self.http.fetch, self.http.check, self.c.log,
+                                                                 enable_mirrors=self.c.options.get('public_mirrors', True))
+                candidates = [(u, item.get('evidence_url', '')) for item in self.hls_candidates[p['id']]
+                              if item['kind'] == 'video' and asset_video_identity(item) == (identity, False) for u in item['urls']]
+                if candidates:
+                    target = {**m, 'kind': 'video'}
+                    if _try_direct(target, candidates):
+                        m.update(target)
+                        return True
         try:
-            result = recover(self.c, self.http, p, m, self.destination(p, m), self.max_bytes)
+            kwargs = {} if (allow_live and allow_wayback) else {'allow_live': allow_live, 'allow_wayback': allow_wayback}
+            result = recover(self.c, self.http, p, m, self.destination(p, m), self.max_bytes, **kwargs)
             m.update(kind='video', hls_recovery=result['hls'])
             self.saved(p, m, result, 'hls_wayback' if result['hls']['scope'] == 'wayback' else 'hls_live', result['hls']['playlist'], p['url'])
             return True
@@ -534,11 +544,12 @@ class RecoveryEngine:
             return False
 
     def _record_public_reports(self, m, current_reports):
-        primary_definitive = current_reports.get('syndication', {}).get('status') in {'not_found', 'no_media', 'found', 'restricted'}
+        any_definitive = any(current_reports.get(src, {}).get('status') in {'not_found', 'no_media', 'found', 'restricted'}
+                             for src in ('syndication', 'fxtwitter', 'vxtwitter'))
         for source, report in current_reports.items():
             raw_status = report.get('status', 'unknown')
             transient = raw_status in {'unavailable', 'rate_limited'}
-            if transient and source != 'syndication' and primary_definitive:
+            if transient and any_definitive:
                 check = {'source': source, 'status': raw_status, 'checked_at': report.get('checked_at') or now(),
                          'evidence_url': report.get('evidence_url', '')}
                 if report.get('error'):
@@ -548,16 +559,12 @@ class RecoveryEngine:
                 self.record(m, source, 'failed' if transient else raw_status, report.get('error', ''),
                             evidence_url=report.get('evidence_url', ''), checked_at=report.get('checked_at') or now())
 
-    def run(self):
-        ordered = self.c.ordered_posts('sources') if hasattr(self.c, 'ordered_posts') else self.c.store.posts()
-        post_pending = [(p, pending) for p in ordered if (pending := [m for m in p['media'] if not self.media_saved(m)])]
-        posts, deep_queue = [p for p, _ in post_pending], []
-        self.c.progress(stage='sources', completed=0, total=len(posts))
-        self.cached_links(posts)
-        # Pass 1 (Fast high-yield pass): sibling reuse, HLS, live CDN & public metadata.
-        for number, (p, pending) in enumerate(post_pending, 1):
+    def _run_window(self, window, total_posts):
+        deep_queue = []
+        # Pass 1 (Fast high-yield pass): sibling reuse, live-only HLS, live CDN & public metadata.
+        for number, (p, pending) in window:
             self.http.check()
-            self.c.progress(completed=number - 1, total=len(posts))
+            self.c.progress(completed=number - 1, total=total_posts)
             if hasattr(self.c, 'visit_post'):
                 self.c.visit_post('sources', p)
             still_pending, reused_any = [], False
@@ -575,10 +582,10 @@ class RecoveryEngine:
             active = [m for m in still_pending if not self.check_cached(p, m)]
             self.stats['cached'] += len(still_pending) - len(active)
             if not active:
-                self.c.progress(completed=number, total=len(posts))
+                self.c.progress(completed=number, total=total_posts)
                 continue
-            self.c.log(f"多源恢复 {number}/{len(posts)} · #{p['id']}")
-            unresolved, attempted = [], {id(m): {} for m in active}
+            self.c.log(f"多源恢复 {number}/{total_posts} · #{p['id']}")
+            unresolved, post_attempted = [], {}
             for m in active:
                 self.http.check()
                 if self._reuse_sibling_video(p, m):
@@ -589,18 +596,16 @@ class RecoveryEngine:
                 finished = False
                 try:
                     if m['kind'] == 'hls':
-                        if self.hls(p, m, attempted[id(m)]):
+                        if self.hls(p, m, post_attempted, allow_wayback=False):
                             finished = True
-                        elif video_identity(m):
-                            unresolved.append(m)
                         else:
-                            finished = True
+                            unresolved.append(m)
                         continue
                     candidates = [(u, p['url']) for u in image_variants(m) if not m.get('reference_only') or ((it := media_item(u)) and related(m, it))]
                     if m.get('recovered_video_url'):
                         candidates.insert(0, (m['recovered_video_url'], m.get('source_evidence', '')))
                     candidates += self.local_candidates.get(m['key'], [])
-                    if not self.direct(p, m, candidates, attempted[id(m)]):
+                    if not self.direct(p, m, candidates, post_attempted):
                         unresolved.append(m)
                 finally:
                     self.checkpoint_media(p, m, finished)
@@ -619,18 +624,18 @@ class RecoveryEngine:
                             current_reports = {s: r for s, r in p.get('source_checks', {}).items() if r is not previous_reports.get(s)}
                         self._record_public_reports(m, current_reports)
                         cands = [(u, it.get('evidence_url', '')) for it in discovered if related(m, it) for u in it['urls']]
-                        if self.direct(p, m, cands, attempted[id(m)]):
+                        if self.direct(p, m, cands, post_attempted):
                             self.checkpoint_media(p, m, True)
                             continue
                     still_deep.append(m)
                 unresolved = still_deep
             if unresolved:
-                deep_queue.append((number, p, unresolved, attempted))
+                deep_queue.append((number, p, unresolved, post_attempted))
             else:
                 self.c.store.save_post(p)
-                self.c.progress(completed=number, total=len(posts))
-        # Pass 2 (Deep historical archive pass): Wayback configs/embeds/CDX and Common Crawl.
-        for number, p, unresolved, attempted in deep_queue:
+                self.c.progress(completed=number, total=total_posts)
+        # Pass 2 (Deep historical archive pass): Wayback configs/embeds/MP4/HLS and Common Crawl.
+        for number, p, unresolved, post_attempted in deep_queue:
             self.http.check()
             if hasattr(self.c, 'visit_post'):
                 self.c.visit_post('sources', p)
@@ -642,12 +647,16 @@ class RecoveryEngine:
                     if self._reuse_sibling_video(p, m):
                         finished = True
                         continue
-                    if (archived := self.archived_config(p, m)) and self.direct(p, m, archived, attempted[id(m)]):
+                    if (archived := self.archived_config(p, m)) and self.direct(p, m, archived, post_attempted):
                         continue
-                    if (historical := self.archived_metadata(p, m)) and self.direct(p, m, historical, attempted[id(m)]):
+                    if (historical := self.archived_metadata(p, m)) and self.direct(p, m, historical, post_attempted):
                         continue
                     if self.archive_media(p, m):
                         continue
+                    if m['kind'] == 'hls' and self._wayback_allowed():
+                        if self.hls(p, m, post_attempted, allow_live=False, allow_wayback=True):
+                            finished = True
+                            continue
                     if (vid_ident := video_identity(m)) and vid_ident in cc_tried:
                         self.record(m, 'common_crawl', *cc_tried[vid_ident][:2], scope=cc_tried[vid_ident][2])
                     elif self.cc_recover(p, m):
@@ -662,7 +671,17 @@ class RecoveryEngine:
                 finally:
                     self.checkpoint_media(p, m, finished)
             self.c.store.save_post(p)
-            self.c.progress(completed=number, total=len(posts))
+            self.c.progress(completed=number, total=total_posts)
+
+    def run(self):
+        ordered = self.c.ordered_posts('sources') if hasattr(self.c, 'ordered_posts') else self.c.store.posts()
+        post_pending = [(p, pending) for p in ordered if (pending := [m for m in p['media'] if not self.media_saved(m)])]
+        posts = [p for p, _ in post_pending]
+        self.c.progress(stage='sources', completed=0, total=len(posts))
+        self.cached_links(posts)
+        indexed = list(enumerate(post_pending, 1))
+        for start in range(0, len(indexed), 24):
+            self._run_window(indexed[start:start + 24], len(posts))
         self.stats['requests'] = self.http.requests
         self.c.run_info['multi_source'] = dict(self.stats)
         self.c.progress(completed=len(posts), total=len(posts))

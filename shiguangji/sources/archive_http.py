@@ -152,7 +152,7 @@ def corrupt_page(raw):
 def media_search_prefix(item):
     u = urlsplit(item["urls"][0])
     path = re.sub(r":(?:orig|large|medium|small|thumb)$", "", u.path)
-    return f"{u.hostname}{image_stem(path) if u.hostname == 'pbs.twimg.com' else path}"
+    return f"{u.hostname}{image_stem(path) if u.hostname in {'pbs.twimg.com', 'p.twimg.com'} else path}"
 
 
 def video_search_prefix(item):

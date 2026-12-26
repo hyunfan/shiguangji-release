@@ -13,9 +13,9 @@ from shiguangji.core.core_errors import ArchiveError
 class DeferredRequest(ArchiveError):
     request_sent = False
 
-    def __init__(self, until):
+    def __init__(self, until, *, status=0):
         self.retry_at = until
-        super().__init__('请求暂缓，最早可重试时间：' + utc(until), reason='retry_cooldown')
+        super().__init__('请求暂缓，最早可重试时间：' + utc(until), reason='retry_cooldown', status=status)
 
 
 class TrackedResponse:
@@ -79,9 +79,14 @@ class RetryPolicy:
         if entry is not None and entry.get('host') != host:
             entry['host'] = host
             self.save()
-        until = self.until(url)
-        if until > self.clock():
-            raise DeferredRequest(until)
+        current = self.clock()
+        url_until = entry.get('until', 0) if entry else 0
+        host_until = self.data['hosts'].get(host, {}).get('until', 0)
+        until = max(url_until, host_until)
+        if until > current:
+            # Preserve definite HTTP absence/denial status when deferred solely by a per-URL rule.
+            cached_status = entry.get('status', 0) if (entry and url_until >= host_until and host_until <= current) else 0
+            raise DeferredRequest(until, status=cached_status)
 
     def failure(self, url, status=0, retry_after=0):
         current = self.clock()
