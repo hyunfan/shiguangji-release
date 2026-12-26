@@ -1,4 +1,4 @@
-/* Collection panel: library list, selected collection, new-files viewer, identity and delete dialogs. */
+/* Collection panel: library list, selected collection, new-files center, identity and delete dialogs. */
 (() => {
   'use strict';
   const App = window.ShiguangjiApp;
@@ -45,9 +45,13 @@
     if (!items.length) list.append(el('p', 'hint', '整理后的合集会保存在这里。'));
     items.forEach(m => {
       const b = el('button', 'library-item' + (m.username === state.selected ? ' active' : ''));
-      b.append(el('strong', '', (isInstagram(m.username) ? '' : 'X ') + displayName(m.username)),
-        el('span', '', `${m.counts.posts} 条帖子 · ${m.task_summary ? m.task_summary.result_label : App.resultStatus(m)}`));
-      if (m.task_summary) { const badge = el('span'); statusBadge(badge, m.task_summary); b.append(badge); }
+      const top = el('div', 'library-item-top');
+      top.append(el('strong', '', (isInstagram(m.username) ? '' : 'X ') + displayName(m.username)));
+      if (m.task_summary) { const badge = el('span'); statusBadge(badge, m.task_summary); top.append(badge); }
+      const sub = el('div', 'library-item-sub');
+      sub.append(el('span', '', `${m.counts.posts} 条帖子 · ${m.task_summary ? m.task_summary.result_label : App.resultStatus(m)}`));
+      if (Number(m.new_files_count) > 0) sub.append(el('span', 'new-dot', `+${m.new_files_count} 新`));
+      b.append(top, sub);
       const names = linkedNames(m.identity);
       if (names.length) b.append(el('span', 'library-identity', '同一账号 · ' + names.map(a => '@' + a.username).join('、')));
       b._filterKey = [m.username, displayName(m.username), ...names.map(a => a.username)].join(' ').toLowerCase();
@@ -110,27 +114,51 @@
       state.lastUpdate = revision;
     }
   }
+  function triggerControlEvent(node, type) {
+    if (!node) return;
+    if (typeof Event !== 'undefined' && node.dispatchEvent) node.dispatchEvent(new Event(type));
+    else node.fire?.(type);
+  }
   async function locatePost(handle, targetId) {
     $('new-files-dialog').close();
     if (handle && state.selected !== handle) await select(handle);
     const search = $('search');
     if (search && targetId) {
       search.value = targetId;
-      if (typeof Event !== 'undefined' && search.dispatchEvent) search.dispatchEvent(new Event('input'));
-      else search.fire?.('input');
+      triggerControlEvent(search, 'input');
     }
     $('collection').scrollIntoView?.({behavior: 'smooth', block: 'start'});
   }
   function renderNewFiles() {
     const modal = state.newFilesModal;
     if (!modal) return;
-    const {handle, items, total, filter} = modal;
-    const images = items.filter(it => it.kind !== 'video').length;
-    const videos = items.filter(it => it.kind === 'video').length;
-    $('new-files-title').textContent = `${displayName(handle)} · 本次新增 ${total} 个文件`;
-    $('new-files-summary').textContent = `图片 ${images} · 视频 ${videos}` + (total > items.length ? ` · 当前展示最近 ${items.length} 个` : '');
+    const {mode, handle, items, total, filter, account, accounts} = modal;
+    const isAll = mode === 'recent';
+    const scoped = isAll && account !== 'all' ? items.filter(it => it.handle === account) : items;
+    const images = scoped.filter(it => it.kind !== 'video').length;
+    const videos = scoped.filter(it => it.kind === 'video').length;
+    $('new-files-title').textContent = isAll ? '最近新增文件' : `${displayName(handle)} · 本次新增 ${total} 个文件`;
+    $('new-files-summary').textContent = items.length
+      ? `图片 ${images} · 视频 ${videos}` + (total > items.length ? ` · 当前展示最近 ${items.length} 个` : '')
+      : '后续查询或队列运行下载到新媒体后，会自动汇总展示在这里。';
+    const acctSelect = $('new-files-account-filter');
+    const showAccountSelect = isAll && Array.isArray(accounts) && accounts.length > 1;
+    acctSelect.hidden = !showAccountSelect;
+    if (showAccountSelect && acctSelect._renderedKey !== JSON.stringify(accounts)) {
+      acctSelect.replaceChildren();
+      const allOpt = el('option', '', `全部博主（${items.length}）`);
+      allOpt.value = 'all';
+      acctSelect.append(allOpt);
+      for (const a of accounts) {
+        const opt = el('option', '', `${displayName(a.handle)}（${a.count}）`);
+        opt.value = a.handle;
+        acctSelect.append(opt);
+      }
+      acctSelect._renderedKey = JSON.stringify(accounts);
+    }
+    if (showAccountSelect) acctSelect.value = account;
     const tabMap = [
-      ['new-files-filter-all', 'all', `全部（${items.length}）`],
+      ['new-files-filter-all', 'all', `全部（${scoped.length}）`],
       ['new-files-filter-image', 'image', `图片（${images}）`],
       ['new-files-filter-video', 'video', `视频（${videos}）`],
     ];
@@ -139,12 +167,17 @@
       btn.textContent = label;
       btn.classList.toggle('active', filter === key);
     }
-    const filtered = items.filter(it => filter === 'all' || (filter === 'video' ? it.kind === 'video' : it.kind !== 'video'));
+    const filtered = scoped.filter(it => filter === 'all' || (filter === 'video' ? it.kind === 'video' : it.kind !== 'video'));
     const grid = $('new-files-grid');
     grid.replaceChildren();
-    $('new-files-empty').hidden = filtered.length > 0;
+    const emptyBox = $('new-files-empty');
+    emptyBox.hidden = filtered.length > 0;
+    const emptyText = emptyBox.children[0];
+    if (emptyText) emptyText.textContent = items.length ? '当前筛选下没有新增文件。' : '还没有记录到新下载的文件；下次查找下载到新图片或视频后会自动出现在这里。';
+    $('new-files-show-saved').hidden = filtered.length > 0 || !state.selected;
     for (const item of filtered) {
-      const url = safeMediaUrl(handle, item.path);
+      const itemHandle = item.handle || handle;
+      const url = safeMediaUrl(itemHandle, item.path);
       if (!url) continue;
       const filename = item.path.split('/').pop() || 'media';
       const card = el('article', 'new-file-card');
@@ -168,6 +201,7 @@
       dl.href = url; dl.download = filename;
       media.append(dl);
       const body = el('div', 'new-file-body');
+      if (isAll) body.append(el('div', 'new-file-account', displayName(itemHandle)));
       const meta = el('div', 'new-file-meta');
       meta.append(el('span', 'source-tag', sourceLabel(item.source, item.reused)));
       const sizeText = formatBytes(item.bytes);
@@ -181,7 +215,7 @@
       if (postRef) {
         const locate = el('button', 'text-button locate-post', '定位到帖子');
         locate.type = 'button';
-        locate.addEventListener('click', () => locatePost(handle, postRef));
+        locate.addEventListener('click', () => locatePost(itemHandle, postRef));
         footer.append(locate);
       }
       body.append(footer);
@@ -190,11 +224,32 @@
     }
   }
   function openNewFiles(handle, items, total = 0) {
-    const valid = (Array.isArray(items) ? items : []).filter(it => it && safeMediaUrl(handle, it.path));
+    const valid = (Array.isArray(items) ? items : []).filter(it => it && safeMediaUrl(handle, it.path))
+      .map(it => ({...it, handle}));
     if (!handle || !valid.length) return;
-    state.newFilesModal = {handle, items: valid, total: Math.max(valid.length, Number(total) || 0), filter: 'all'};
+    state.newFilesModal = {mode: 'single', handle, items: valid, total: Math.max(valid.length, Number(total) || 0), filter: 'all', account: 'all', accounts: []};
     renderNewFiles();
     $('new-files-dialog').showModal();
+  }
+  async function openRecentNewFiles() {
+    if (!state.supportsRecentNewFiles) return;
+    $('new-files-title').textContent = '最近新增文件';
+    $('new-files-summary').textContent = '正在读取…';
+    $('new-files-grid').replaceChildren();
+    $('new-files-empty').hidden = true;
+    $('new-files-dialog').showModal();
+    try {
+      const data = await api('/api/recent-new-files');
+      const raw = Array.isArray(data?.items) ? data.items : [];
+      const valid = raw.filter(it => it && it.handle && safeMediaUrl(it.handle, it.path));
+      const counts = new Map();
+      for (const it of valid) counts.set(it.handle, (counts.get(it.handle) || 0) + 1);
+      const accounts = [...counts.entries()].map(([h, c]) => ({handle: h, count: c}));
+      state.newFilesModal = {mode: 'recent', handle: '', items: valid, total: Math.max(valid.length, Number(data?.total) || 0), filter: 'all', account: 'all', accounts};
+      renderNewFiles();
+    } catch (e) {
+      $('new-files-summary').textContent = '读取新增文件失败：' + e.message;
+    }
   }
   async function loadIdentity() {
     const target = state.identityTarget, info = await api('/api/identity/' + encodeURIComponent(target));
@@ -255,6 +310,19 @@
       renderNewFiles();
     });
   }
+  $('new-files-account-filter').addEventListener('change', () => {
+    if (!state.newFilesModal) return;
+    state.newFilesModal.account = $('new-files-account-filter').value || 'all';
+    renderNewFiles();
+  });
+  $('new-files-show-saved').addEventListener('click', () => {
+    $('new-files-dialog').close();
+    const filter = $('type-filter');
+    if (filter) {
+      filter.value = 'saved';
+      triggerControlEvent(filter, 'change');
+    }
+  });
   $('identity-button').addEventListener('click', async () => {
     if (!state.supportsIdentity || !state.selected || state.actionPending) return;
     state.identityTarget = state.selected; $('more-actions').open = false; $('identity-message').textContent = '';
@@ -295,5 +363,5 @@
       await App.poll(true);
     }
   });
-  Object.assign(App, {select, choose, library, load, openNewFiles, renderNewFiles, applyLibraryFilter});
+  Object.assign(App, {select, choose, library, load, openNewFiles, openRecentNewFiles, renderNewFiles, applyLibraryFilter});
 })();

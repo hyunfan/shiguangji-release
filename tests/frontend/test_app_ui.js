@@ -1475,3 +1475,37 @@ test('sidebar library-filter filters visible collections by username and alias w
   assert.equal(app.get('library').children[1].hidden,false);
   assert.equal(app.calls.length,callsBefore);
 });
+
+test('topbar recent-new-files center filters across accounts, shows sidebar badge and toggles compact finished panels',async()=>{
+  const recentItems=[
+    {handle:'alice',path:'media/a1.jpg',kind:'image',post_id:'10',text:'alice pic',bytes:1024,source:'wayback'},
+    {handle:'bob',path:'media/b1.mp4',kind:'video',post_id:'20',text:'bob clip',bytes:4096,source:'live_cdn'},
+  ];
+  const app=createApp({users:['alice','bob'],handler:(call,server)=>{
+    if(call.path==='/api/state')return response({token:server.token,capabilities:['task_queue','recent_new_files'],stages:{},
+      job:{...idleJob(),username:'alice',status:'complete',run_id:'r-done',task_summary:taskSummary('finished','no_progress')},
+      queue:{state:'finished',counts:{finished:2},items:[{id:'1',username:'alice',state:'finished'}]},
+      recent_new_files_count:2});
+    if(call.path==='/api/collections')return response([
+      {...server.manifests.get('alice'),new_files_count:3},
+      {...server.manifests.get('bob'),new_files_count:0},
+    ]);
+    if(call.path==='/api/recent-new-files')return response({items:recentItems,total:2,accounts:[{handle:'alice',count:1},{handle:'bob',count:1}]});
+  }});
+  await settle();
+  assert.equal(app.get('recent-new-files-btn').hidden,false);
+  assert.match(app.get('recent-new-files-btn').textContent,/新增文件（2）/);
+  assert.match(app.get('library').children[0].textContent,/\+3 新/);
+  assert.equal(app.get('job-panel').classList.contains('job-compact'),true);
+  assert.equal(app.get('queue-panel').classList.contains('queue-finished'),true);
+  await app.get('job-expand-toggle').fire('click');
+  assert.equal(app.get('job-panel').classList.contains('job-compact'),false);
+  await app.get('recent-new-files-btn').fire('click');await settle();
+  assert.equal(app.get('new-files-dialog').open,true);
+  assert.equal(app.get('new-files-account-filter').hidden,false);
+  assert.equal(app.get('new-files-grid').children.length,2);
+  app.get('new-files-account-filter').value='bob';
+  await app.get('new-files-account-filter').fire('change');
+  assert.equal(app.get('new-files-grid').children.length,1);
+  assert.match(app.get('new-files-grid').textContent,/@bob/);
+});

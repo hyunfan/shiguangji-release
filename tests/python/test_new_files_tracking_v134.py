@@ -13,6 +13,7 @@ from shiguangji.media.media_inventory import new_media_records
 from shiguangji.storage.collection_export import export_collection
 from shiguangji.storage.collection_reader import read_summary
 from shiguangji.storage.collection_store import Store
+from shiguangji.storage.recent_new_files import read_recent_new_files, recent_new_files_count, record_recent_new_files
 from shiguangji.tasks.job_state import read_job, write_job
 from shiguangji.tasks.task_service import TaskService
 
@@ -197,6 +198,34 @@ class BatchAndFinalizerNewFilesTests(unittest.TestCase):
             m_zero = svc.finalize_result('alice', 'partial', {'mode': 'full'}, zip_only=False)
             self.assertEqual(m_zero['last_run']['new_media_files'], [])
             self.assertEqual(m_zero['last_run']['new_media_total'], 0)
+
+    def test_cross_account_recent_new_files_journal_merges_dedupes_and_skips_deleted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for name in ('alice', 'bob'):
+                (base / name).mkdir()
+                (base / name / 'manifest.json').write_text('{}', encoding='utf-8')
+            record_recent_new_files(base, 'alice', [
+                {'path': 'media/a1.jpg', 'kind': 'image', 'post_id': '1', 'bytes': 100, 'source': 'live_cdn'},
+                {'path': 'media/../evil.jpg', 'kind': 'image', 'post_id': '9'},
+            ], run_id='r1', added_at='2026-12-26T10:00:00Z')
+            record_recent_new_files(base, 'bob', [
+                {'path': 'media/b1.mp4', 'kind': 'video', 'post_id': '2', 'bytes': 2000, 'source': 'common_crawl'},
+            ], run_id='r2', added_at='2026-12-26T10:05:00Z')
+            data = read_recent_new_files(base, live_handle='alice', live_items=[
+                {'path': 'media/a2.jpg', 'kind': 'image', 'post_id': '3', 'bytes': 300, 'source': 'wayback'},
+                {'path': 'media/a1.jpg', 'kind': 'image', 'post_id': '1', 'bytes': 100, 'source': 'live_cdn'},
+            ])
+            self.assertEqual([(it['handle'], it['path']) for it in data['items']], [
+                ('alice', 'media/a2.jpg'), ('alice', 'media/a1.jpg'), ('bob', 'media/b1.mp4')
+            ])
+            self.assertEqual(data['total'], 3)
+            self.assertEqual(recent_new_files_count(base), 2)
+            # Deleting bob's collection removes bob from recent new files immediately
+            (base / 'bob' / 'manifest.json').unlink()
+            after_delete = read_recent_new_files(base)
+            self.assertEqual([it['handle'] for it in after_delete['items']], ['alice'])
+            self.assertEqual(after_delete['total'], 1)
 
 
 if __name__ == '__main__':

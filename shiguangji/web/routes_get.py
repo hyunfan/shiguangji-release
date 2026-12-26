@@ -10,6 +10,7 @@ from shiguangji.core.app_version import VERSION
 from shiguangji.platforms.platform_accounts import account_info, collection_key as username
 from shiguangji.storage.collection_export import zip_is_current
 from shiguangji.storage.collection_reader import post_page, read_document, read_summary
+from shiguangji.storage.recent_new_files import read_recent_new_files, recent_new_files_count
 from shiguangji.storage.storage_policy import settings as storage_settings
 from shiguangji.system.reliability import settings as reliability_settings
 from shiguangji.tasks.task_status import collection_summary
@@ -17,7 +18,7 @@ from shiguangji.web.files import STATIC_FILES, collection_file
 
 CAPABILITIES = ["reliability", "repair", "force_recheck", "restart_recovery", "multi_source", "post_discovery",
                 "bounded_batches", "auto_batches", "delete_collection", "prevent_sleep", "account_identity", "task_history"]
-LATER_CAPABILITIES = ['auto_alias_search', 'task_status', 'task_queue', 'instagram', 'post_pagination', 'new_files_viewer']
+LATER_CAPABILITIES = ['auto_alias_search', 'task_status', 'task_queue', 'instagram', 'post_pagination', 'new_files_viewer', 'recent_new_files']
 
 
 def query(h):
@@ -34,9 +35,20 @@ def state(h, env, path):
         identity = env.identity_snapshot(tasks.base, tasks.job['username']) if tasks.job.get('username') else {}
         alias = tasks.job.get('alias_discovery', {}) if tasks.job.get('running') and tasks.job.get('stage') == 'identity_search' else identity.get('search') or tasks.job.get('alias_discovery', {})
         job = {**tasks.job, **account_info(tasks.job.get('username','')), 'identity': identity, 'task_summary': tasks.reconcile_summary(env.task_summary(tasks.job, alias=alias))}
+        live_handle = tasks.job.get('username', '') if tasks.job.get('running') else ''
+        live_items = tasks.job.get('new_files_list') or ()
         return h.json({"app": "x-wayback-library", "version": VERSION, "capabilities": capabilities + LATER_CAPABILITIES, "token": env.TOKEN, "job": job, "queue": tasks.task_queue().public(), "stages": {**env.STAGES,'backup':env.STABILITY_STAGE}, "data_dir": str(tasks.base),
                        'health':tasks.health_snapshot(), 'guard':env.guard_status(env.ROOT,h.server.server_address[1]), 'reliability':reliability_settings(tasks.base),
-                       'cloud_backup':env.CLOUD.snapshot() if env.CLOUD else None, 'storage':env.storage_service().snapshot()})
+                       'cloud_backup':env.CLOUD.snapshot() if env.CLOUD else None, 'storage':env.storage_service().snapshot(),
+                       'recent_new_files_count': recent_new_files_count(tasks.base, live_handle=live_handle, live_items=live_items)})
+
+
+def recent_new_files(h, env, path):
+    tasks = env.TASKS
+    with tasks.lock:
+        live_handle = tasks.job.get('username', '') if tasks.job.get('running') else ''
+        live_items = list(tasks.job.get('new_files_list') or ())
+    return h.json(read_recent_new_files(tasks.base, live_handle=live_handle, live_items=live_items))
 
 
 def cloud_media(h, env, path):
@@ -71,11 +83,14 @@ def collection_entry(env, folder):
     entry_summary = tasks.reconcile_summary(collection_summary(m, tasks.job, busy))
     if m["status"] == "running" and not busy:
         m["status"] = "paused"
+    last_run = m.get('last_run') if isinstance(m.get('last_run'), dict) else {}
+    new_count = int(last_run.get('new_media_total') or len(last_run.get('new_media_files') or []))
     return {
         **account_info(m['username']),
         **{k: m[k] for k in ("username", "status", "updated_at", "counts")},
         'identity': {k: ident[k] for k in ('status', 'user_id', 'aliases', 'search')},
         'task_summary': entry_summary,
+        'new_files_count': new_count,
     }
 
 
@@ -175,6 +190,7 @@ EXACT = {
     "/api/state": state,
     "/api/history": history,
     "/api/collections": collections,
+    "/api/recent-new-files": recent_new_files,
 }
 # Checked in order after the exact routes; the first matching prefix wins.
 PREFIXES = (

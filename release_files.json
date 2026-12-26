@@ -77,6 +77,7 @@
   "shiguangji/storage/collection_store.py",
   "shiguangji/storage/compact_library.py",
   "shiguangji/storage/compressed_files.py",
+  "shiguangji/storage/recent_new_files.py",
   "shiguangji/storage/recovery_report.py",
   "shiguangji/storage/storage_guard.py",
   "shiguangji/storage/storage_policy.py",

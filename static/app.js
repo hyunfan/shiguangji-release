@@ -110,6 +110,12 @@
       state.supportsAuto = has('auto_batches'); state.supportsDelete = has('delete_collection');
       state.supportsPagination = has('post_pagination'); state.supportsQueue = has('task_queue');
       state.supportsIdentity = has('account_identity'); state.supportsDiscovery = has('post_discovery');
+      state.supportsRecentNewFiles = has('recent_new_files');
+      state.recentNewFilesCount = Number(s.recent_new_files_count) || 0;
+      const recentBtn = $('recent-new-files-btn');
+      recentBtn.hidden = !state.supportsRecentNewFiles;
+      recentBtn.classList.toggle('has-new', state.recentNewFilesCount > 0);
+      recentBtn.textContent = state.recentNewFilesCount > 0 ? `✦ 新增文件（${state.recentNewFilesCount}）` : '✦ 新增文件';
       state.supportsRepair = Boolean(state.supportsMultiSource || has('repair') || s.version === '1.1');
       $('runtime-version').textContent = typeof s.version === 'string' && s.version ? `当前版本：${s.version}` : '当前版本：后台未提供';
       $('runtime-folder').textContent = typeof s.data_dir === 'string' && s.data_dir ? s.data_dir : '当前后台未提供保存目录；请查看启动日志。';
@@ -228,6 +234,12 @@
   $('job-new-files-btn').addEventListener('click', () => {
     if (state.jobHandle && state.jobNewFiles.length) App.openNewFiles(state.jobHandle, state.jobNewFiles, state.jobNewTotal);
   });
+  $('job-expand-toggle').addEventListener('click', () => {
+    state.jobExpanded = !state.jobExpanded;
+    $('job-panel').classList.toggle('job-compact', !state.jobRunning && !state.jobExpanded);
+    $('job-expand-toggle').textContent = state.jobExpanded ? '收起 ▴' : '展开详情 ▾';
+  });
+  $('recent-new-files-btn').addEventListener('click', () => { App.openRecentNewFiles(); });
   $('collection-new-files-btn').addEventListener('click', () => {
     if (state.selected && state.collectionNewFiles.length) App.openNewFiles(state.selected, state.collectionNewFiles, state.collectionNewTotal);
   });

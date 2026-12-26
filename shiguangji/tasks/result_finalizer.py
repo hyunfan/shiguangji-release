@@ -2,6 +2,7 @@
 from shiguangji.core.archive_support import now
 from shiguangji.storage.collection_export import export_collection, publish_manifest
 from shiguangji.storage.collection_store import Store
+from shiguangji.storage.recent_new_files import record_recent_new_files
 from shiguangji.tasks.task_status import collection_summary, summary as task_summary
 
 
@@ -53,6 +54,11 @@ class ResultFinalizer:
             info.update(run_id=self.job.get('run_id', ''), automatic=self.job.get('automatic', {}),
                         new_media_files=new_files, new_media_total=new_total,
                         options={k: options[k] for k in ('mode', 'multi_source', 'common_crawl', 'public_mirrors', 'max_pages') if k in options})
+            if new_files:
+                try:
+                    record_recent_new_files(self.base, handle, new_files, run_id=self.job.get('run_id', ''), added_at=now())
+                except OSError:
+                    pass
             final = task_summary({**manifest, **{k: self.job[k] for k in ('run_id', 'automatic', 'batch', 'work_pending', 'alias_discovery') if k in self.job},
                                   'last_run': info, 'task_summary': {}, 'status': status, 'mode': options.get('mode', 'full'),
                                   'errors': [] if options.get('mode') == 'identity' else manifest.get('errors', []),
