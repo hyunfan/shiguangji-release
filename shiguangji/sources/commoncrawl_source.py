@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 import re
+import time
 from datetime import datetime
 from urllib.parse import urlencode, urlsplit
 
+from shiguangji.core.atomic_io import atomic_write_text
 from shiguangji.media.media_files import media_valid as _media_valid
 from shiguangji.platforms.extractor import image_stem, media_item, video_prefix
 from shiguangji.sources.cancellation import inflate_bounded
@@ -23,7 +26,9 @@ RECORD_LIMIT = 64 * 1024 * 1024
 RESULTS_PER_INDEX = 20
 WARC_ATTEMPTS = 6
 SCAN_VERSION = 2
+CATALOG_CACHE_TTL = 24 * 3600
 _CC_ID_RE = re.compile(r"CC-MAIN-\d{4}-\d{2}")
+_MEM_CATALOG = {}
 
 
 class CommonCrawlError(ValueError):
@@ -183,9 +188,10 @@ def _warc_payload(raw, row, item, prefix, max_bytes):
 
 
 class CommonCrawlSource:
-    def __init__(self, fetch, check=lambda: None, log=lambda message: None, max_indexes=6):
+    def __init__(self, fetch, check=lambda: None, log=lambda message: None, max_indexes=6, cache_dir=None):
         self.fetch, self.check, self.log = fetch, check, log
         self.max_indexes = max(1, min(int(max_indexes), 12))
+        self.cache_dir = Path(cache_dir) if cache_dir else None
         self._collections, self._queries, self.last_scope = None, {}, []
 
     def _read(self, url, limit, headers=None):
@@ -200,22 +206,59 @@ class CommonCrawlSource:
             raise CommonCrawlError("Common Crawl 未返回请求的局部文件范围。")
         return data, metadata
 
+    def _load_cached_catalog(self):
+        if self.cache_dir is None:
+            return None
+        key = str(self.cache_dir.resolve())
+        now_ts = time.time()
+        if (entry := _MEM_CATALOG.get(key)) and now_ts - entry[0] < CATALOG_CACHE_TTL:
+            return list(entry[1])
+        path = self.cache_dir / ".cc-collections-cache.json"
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and now_ts - float(saved.get("fetched_at", 0)) < CATALOG_CACHE_TTL:
+                ids = [c for c in saved.get("collections", []) if isinstance(c, str) and _CC_ID_RE.fullmatch(c)]
+                if ids:
+                    _MEM_CATALOG[key] = (float(saved["fetched_at"]), ids)
+                    return list(ids)
+        except (OSError, ValueError, TypeError):
+            pass
+        return None
+
+    def _save_cached_catalog(self, ids):
+        if self.cache_dir is None or not ids:
+            return
+        now_ts = time.time()
+        key = str(self.cache_dir.resolve())
+        _MEM_CATALOG[key] = (now_ts, list(ids))
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(self.cache_dir / ".cc-collections-cache.json",
+                              json.dumps({"fetched_at": now_ts, "collections": list(ids)}), sync=False)
+        except OSError:
+            pass
+
     def _indexes(self, post, item=None):
         if self._collections is None:
-            raw, metadata = self._read(COLLECTIONS_URL, INDEX_LIMIT)
-            if metadata.get("content_encoding", "").lower() == "gzip":
-                raw = _inflate(raw, INDEX_LIMIT)
-            try:
-                listings = json.loads(raw)
-            except (ValueError, UnicodeError) as error:
-                raise CommonCrawlError("Common Crawl 集合列表格式无效。") from error
-            if not isinstance(listings, list):
-                raise CommonCrawlError("Common Crawl 集合列表格式无效。")
-            self._collections = sorted({c["id"] for c in listings[:2048]
-                                        if isinstance(c, dict) and isinstance(c.get("id"), str) and _CC_ID_RE.fullmatch(c["id"])}, reverse=True)
-            if not self._collections:
-                self._collections = None
-                raise CommonCrawlError("Common Crawl 未返回可用集合列表，不能据此判定已查完。")
+            cached = self._load_cached_catalog()
+            if cached:
+                self._collections = cached
+            else:
+                raw, metadata = self._read(COLLECTIONS_URL, INDEX_LIMIT)
+                if metadata.get("content_encoding", "").lower() == "gzip":
+                    raw = _inflate(raw, INDEX_LIMIT)
+                try:
+                    listings = json.loads(raw)
+                except (ValueError, UnicodeError) as error:
+                    raise CommonCrawlError("Common Crawl 集合列表格式无效。") from error
+                if not isinstance(listings, list):
+                    raise CommonCrawlError("Common Crawl 集合列表格式无效。")
+                self._collections = sorted({c["id"] for c in listings[:2048]
+                                            if isinstance(c, dict) and isinstance(c.get("id"), str) and _CC_ID_RE.fullmatch(c["id"])}, reverse=True)
+                if not self._collections:
+                    self._collections = None
+                    raise CommonCrawlError("Common Crawl 未返回可用集合列表，不能据此判定已查完。")
+                self._save_cached_catalog(self._collections)
         targets = []
         for value in [post.get("created_at", "")] + [c.get("timestamp", "") for c in post.get("captures", [])[:20]]:
             try:

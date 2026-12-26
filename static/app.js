@@ -12,6 +12,7 @@
     $('instagram-seeds').hidden = !ig;
     $('queue-input-label').textContent = ig ? '多个 Instagram 用户名' : '多个 X / Twitter 用户名';
     $('queue-input').placeholder = ig ? '@alice\n@bob.name\nhttps://www.instagram.com/charlie/' : '@alice\n@bob\nhttps://x.com/charlie';
+    App.updateFillIncompleteButton?.();
   }
   const storagePanel = typeof StoragePanel === 'undefined' ? null : StoragePanel.create({
     api, getSelected: () => state.selected, isBusy: () => state.jobRunning || state.actionPending, refresh: () => poll(true),
@@ -114,6 +115,7 @@
       state.supportsIdentity = has('account_identity'); state.supportsDiscovery = has('post_discovery');
       state.supportsRecentNewFiles = has('recent_new_files');
       state.supportsRecentSaved = has('recent_saved_media');
+      state.supportsDownloadNewFiles = has('download_new_files');
       state.supportsOpenFolder = has('open_folder');
       state.recentNewFilesCount = Number(s.recent_new_files_count) || 0;
       const recentBtn = $('recent-new-files-btn');

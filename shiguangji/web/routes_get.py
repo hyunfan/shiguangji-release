@@ -5,7 +5,10 @@
 import hashlib
 import json
 import os
+from pathlib import Path
+import tempfile
 from urllib.parse import parse_qs, urlsplit
+import zipfile
 
 from shiguangji.core.app_version import VERSION
 from shiguangji.platforms.platform_accounts import account_info, collection_key as username
@@ -19,7 +22,7 @@ from shiguangji.web.files import STATIC_FILES, collection_file
 
 CAPABILITIES = ["reliability", "repair", "force_recheck", "restart_recovery", "multi_source", "post_discovery",
                 "bounded_batches", "auto_batches", "delete_collection", "prevent_sleep", "account_identity", "task_history"]
-LATER_CAPABILITIES = ['auto_alias_search', 'task_status', 'task_queue', 'instagram', 'post_pagination', 'new_files_viewer', 'recent_new_files', 'recent_saved_media']
+LATER_CAPABILITIES = ['auto_alias_search', 'task_status', 'task_queue', 'instagram', 'post_pagination', 'new_files_viewer', 'recent_new_files', 'recent_saved_media', 'download_new_files']
 
 
 def query(h):
@@ -56,6 +59,91 @@ def recent_new_files(h, env, path):
 
 def recent_saved_media(h, env, path):
     return h.json(read_recent_saved_media(env.TASKS.base))
+
+
+def download_new_files(h, env, path):
+    tasks = env.TASKS
+    params = query(h)
+    mode = params.get('mode', 'single')
+    kind_filter = params.get('kind', 'all')
+    account_filter = params.get('account', 'all')
+    entries = []
+    if mode == 'recent':
+        with tasks.lock:
+            live_handle = tasks.job.get('username', '') if tasks.job.get('running') else ''
+            live_items = list(tasks.job.get('new_files_list') or ())
+        data = read_recent_new_files(tasks.base, live_handle=live_handle, live_items=live_items, limit=300)
+        entries = [(it['handle'], it) for it in data['items']]
+        zip_name = 'shiguangji-recent-new-files.zip'
+    elif mode == 'saved':
+        data = read_recent_saved_media(tasks.base, limit=150)
+        entries = [(it['handle'], it) for it in data['items']]
+        zip_name = 'shiguangji-recent-saved-media.zip'
+    else:
+        handle = username(params.get('handle', ''))
+        with tasks.lock:
+            if tasks.job.get('username') == handle and tasks.job.get('new_files_list'):
+                raw_items = list(tasks.job.get('new_files_list') or ())
+            else:
+                target = tasks.base / handle / 'manifest.json'
+                if not target.is_file():
+                    return h.json({'error': '未找到该合集。'}, 404)
+                raw_items = list((read_summary(target.parent).get('last_run') or {}).get('new_media_files') or ())
+        entries = [(handle, it) for it in raw_items]
+        zip_name = f'{handle}-new-files.zip'
+    if account_filter != 'all':
+        wanted_acct = username(account_filter)
+        entries = [(hdl, it) for hdl, it in entries if hdl == wanted_acct]
+    if kind_filter == 'video':
+        entries = [(hdl, it) for hdl, it in entries if it.get('kind') == 'video']
+    elif kind_filter == 'image':
+        entries = [(hdl, it) for hdl, it in entries if it.get('kind') != 'video']
+    if not entries:
+        return h.json({'error': '当前筛选下没有可打包的新增文件。'}, 404)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix='sgj-new-', suffix='.zip', delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        added, used_names, total_bytes = 0, set(), 0
+        with zipfile.ZipFile(tmp_path, 'w', compression=zipfile.ZIP_STORED) as archive:
+            for hdl, it in entries[:300]:
+                rel = it.get('path', '')
+                if not isinstance(rel, str) or not rel.startswith('media/') or '\\' in rel or any(p in {'', '.', '..'} for p in rel.split('/')):
+                    continue
+                disk_file = collection_file(tasks.base, f'{hdl}/{rel}')
+                arc_base = f'{hdl}/{Path(rel).name}' if mode in {'recent', 'saved'} else Path(rel).name
+                arc_name = arc_base
+                suffix_n = 2
+                p_arc = Path(arc_base)
+                while arc_name in used_names:
+                    arc_name = p_arc.with_name(f'{p_arc.stem}_{suffix_n}{p_arc.suffix}').as_posix()
+                    suffix_n += 1
+                if disk_file is not None and disk_file.is_file():
+                    sz = disk_file.stat().st_size
+                    if total_bytes + sz > 1024 * 1024 * 1024:
+                        break
+                    archive.write(disk_file, arc_name)
+                    used_names.add(arc_name)
+                    total_bytes += sz
+                    added += 1
+                else:
+                    try:
+                        with env.open_media(tasks.base, hdl, rel) as (cached, record, _):
+                            sz = int(record.get('bytes') or cached.stat().st_size)
+                            if total_bytes + sz > 1024 * 1024 * 1024:
+                                break
+                            archive.write(cached, arc_name)
+                            used_names.add(arc_name)
+                            total_bytes += sz
+                            added += 1
+                    except (OSError, ValueError, KeyError):
+                        continue
+        if not added:
+            return h.json({'error': '新增文件均不可读取，无法打包下载。'}, 404)
+        return h.file(tmp_path, attachment=zip_name, mime='application/zip')
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def cloud_media(h, env, path):
@@ -199,6 +287,7 @@ EXACT = {
     "/api/collections": collections,
     "/api/recent-new-files": recent_new_files,
     "/api/recent-saved-media": recent_saved_media,
+    "/api/download-new-files": download_new_files,
 }
 # Checked in order after the exact routes; the first matching prefix wins.
 PREFIXES = (

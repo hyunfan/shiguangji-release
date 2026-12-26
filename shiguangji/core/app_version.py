@@ -1,2 +1,2 @@
 """Single application release version (independent of data schema versions)."""
-VERSION = '1.36.0'
+VERSION = '1.37.0'

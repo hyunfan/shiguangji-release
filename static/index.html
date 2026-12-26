@@ -24,6 +24,7 @@
       <details class="manual-entry-options"><summary>只想查帖子？</summary><button class="secondary wide" id="discover-input-button" type="button" hidden disabled>仅查找帖子</button><p class="hint" id="discover-input-note" hidden>只读取帖子和正文，本次不下载媒体。</p></details>
     </form>
     <details id="batch-add" class="manual-entry-options" hidden><summary>批量添加，逐个归档</summary>
+      <button id="fill-incomplete-btn" class="secondary small wide" type="button" hidden>填入有缺失媒体的合集</button>
       <form id="queue-form"><label for="queue-input" id="queue-input-label">多个 X / Twitter 用户名</label><textarea id="queue-input" rows="5" maxlength="32768" placeholder="@alice&#10;@bob&#10;https://x.com/charlie"></textarea>
       <p class="hint">每行一个，也可用空格或逗号分隔。最多 100 个，同平台重复 ID 自动去重。可分别选择平台加入同一队列。</p>
       <button id="queue-add" class="primary wide" type="submit">加入队列</button><p class="hint">按当前高级设置逐个归档，账号内自动接着处理。空闲时自动开始；暂停中的队列仅追加，需点击继续。</p></form>
@@ -142,7 +143,7 @@
       <div class="collection-header">
         <div class="collection-heading">
           <p class="eyebrow" id="collection-subtitle">已保存的历史</p>
-          <div class="collection-title-row"><h1 id="collection-title"></h1><p id="collection-status" class="task-badge" hidden></p></div>
+          <div class="collection-title-row"><h1 id="collection-title"></h1><button id="pin-collection-btn" class="text-button pin-btn" type="button" title="置顶收藏此博主" aria-label="置顶收藏此博主">☆</button><p id="collection-status" class="task-badge" hidden></p></div>
           <p id="collection-identity" class="collection-identity" hidden></p>
         </div>
         <div class="actions collection-actions"><button id="continue-button" class="primary" type="button" disabled>继续查找与下载</button><button id="collection-new-files-btn" class="secondary new-files-btn" type="button" hidden>本次新增文件</button><a id="zip-link" class="secondary">下载合集 ↓</a><details id="more-actions" class="more-actions"><summary class="secondary">更多 <span aria-hidden="true">⋯</span></summary><div class="more-actions-panel"><a id="offline-link" class="secondary" target="_blank" rel="noopener">打开离线版</a><button id="open-folder-button" class="secondary" type="button" hidden>打开本地文件夹</button><button id="rebuild-zip" class="secondary" type="button" hidden>重新生成 ZIP</button><button id="identity-button" class="secondary" type="button" hidden>历史用户名</button><div class="menu-caption">单独处理某一步</div><button id="discover-button" class="secondary" type="button" hidden>仅查找帖子</button><button id="repair-button" class="secondary" type="button">仅下载已知媒体</button><p class="hint">通常直接使用“继续查找与下载”即可。</p><button id="delete-button" class="secondary danger" type="button" hidden>删除博主</button><p class="hint" id="delete-note" hidden>该博主正在整理，请先暂停并等待保存完成，再删除。</p></div></details></div>
@@ -174,6 +175,7 @@
     <button id="new-files-filter-image" class="secondary small" type="button">图片</button>
     <button id="new-files-filter-video" class="secondary small" type="button">视频</button>
     <select id="new-files-account-filter" class="new-files-account-filter" aria-label="按博主筛选" hidden></select>
+    <a id="new-files-download-zip" class="secondary small new-files-zip-btn" hidden>打包下载 ZIP ↓</a>
   </div>
   <div id="new-files-empty" class="empty-results" hidden><p>当前筛选下没有新增文件。</p><button id="new-files-show-saved" class="secondary small" type="button" hidden>查看当前合集已下载媒体</button></div>
   <div id="new-files-grid" class="new-files-grid"></div>

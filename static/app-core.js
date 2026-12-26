@@ -7,9 +7,9 @@
     stateGeneration: 0, cacheGeneration: 0, loadSequence: 0, librarySequence: 0, needsCollections: true, storageRevision: '',
     supportsMultiSource: false, supportsDiscovery: false, supportsRepair: false, supportsAuto: false,
     supportsDelete: false, supportsDesktopLauncher: false, supportsIdentity: false, supportsPagination: false, supportsQueue: false,
-    supportsRecentNewFiles: false, supportsRecentSaved: false, supportsOpenFolder: false, recentNewFilesCount: 0,
+    supportsRecentNewFiles: false, supportsRecentSaved: false, supportsDownloadNewFiles: false, supportsOpenFolder: false, recentNewFilesCount: 0,
     jobRunning: false, jobHandle: '', jobRunId: '', jobExpanded: false, jobDismissKey: '', jobNewFiles: [], jobNewTotal: 0, actionPending: false, queueSubmission: null, cloudFormReady: false,
-    libraryItems: [],
+    libraryItems: [], pinned: new Set(),
     selected: '', preferred: '', selectedPosts: null, selectedCollecting: false, selectedSummary: null,
     collectionNewFiles: [], collectionNewTotal: 0, newFilesModal: null, lastUpdate: '',
     inputEdited: false, closeAddOnLoad: false,
@@ -86,6 +86,10 @@
     return text;
   }
   try { state.preferred = localStorage.getItem('wayback-selected') || ''; } catch {}
+  try {
+    const savedPins = JSON.parse(localStorage.getItem('wayback-pinned') || '[]');
+    if (Array.isArray(savedPins)) state.pinned = new Set(savedPins.filter(x => typeof x === 'string' && x));
+  } catch {}
   async function request(path, body) {
     const cached = body === undefined ? responses.get(path) : null, generation = state.cacheGeneration, controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);

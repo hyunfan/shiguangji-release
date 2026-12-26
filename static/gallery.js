@@ -7,7 +7,7 @@
   const checkLabels = {saved: '已恢复', found: '找到媒体线索', not_found: '本次未找到', no_media: '未提供媒体', failed: '请求或读取失败', unavailable: '暂不可用', rate_limited: '请求受限', restricted: '存在访问限制', unsupported: '暂不支持', mismatch: '帖子身份不匹配', pending: '等待检查', unknown: '未确认'};
   let data = null, prefix = '', shown = 40, signature = '', remote = null, remoteTotal = 0, pageSequence = 0, pageBusy = false;
   const cards = new Map(), headings = new Map(), filterIds = ['search', 'type-filter', 'month-filter', 'sort'];
-  let restore = null, images = [], imageKey = '', imageVersion = '', viewMode = 'timeline';
+  let restore = null, images = [], imageKey = '', imageVersion = '', viewMode = 'timeline', preWallFilter = null;
   try { if (localStorage.getItem('wayback-view-mode') === 'wall') viewMode = 'wall'; } catch {}
   const node = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
   const detailsBox = (cls, summary, ...items) => { const d = node('details', cls); d.append(node('summary', '', summary), ...items.filter(Boolean)); return d; };
@@ -215,15 +215,23 @@
     if (wl) wl.className = 'secondary small' + (viewMode === 'wall' ? ' active' : '');
   }
   function setViewMode(mode, focusPostId = '') {
-    viewMode = mode === 'wall' ? 'wall' : 'timeline';
+    const next = mode === 'wall' ? 'wall' : 'timeline';
+    viewMode = next;
     try { localStorage.setItem('wayback-view-mode', viewMode); } catch {}
     updateViewButtons();
     if (viewMode === 'wall' && $('type-filter') && $('type-filter').value === 'all') {
+      preWallFilter = 'all';
       $('type-filter').value = 'saved';
+      shown = 40;
+      if (remote) { loadPage(false); return; }
+    } else if (viewMode === 'timeline' && preWallFilter !== null && !focusPostId && $('type-filter') && $('type-filter').value === 'saved') {
+      $('type-filter').value = preWallFilter;
+      preWallFilter = null;
       shown = 40;
       if (remote) { loadPage(false); return; }
     }
     if (focusPostId && $('search')) {
+      preWallFilter = null;
       $('search').value = focusPostId;
       shown = 40;
       if (remote) { loadPage(false); return; }
@@ -245,7 +253,8 @@
     }
     media.append(downloadLink(m));
     const cap = node('div', 'wall-caption');
-    cap.append(node('span', '', p.created_at ? p.created_at.slice(0, 10) : '日期未知'));
+    const sizeLabel = Number(m.bytes) > 0 ? (m.bytes >= 1048576 ? ` · ${(m.bytes / 1048576).toFixed(1)} MB` : ` · ${Math.max(1, Math.round(m.bytes / 1024))} KB`) : '';
+    cap.append(node('span', '', (p.created_at ? p.created_at.slice(0, 10) : '日期未知') + sizeLabel));
     const jump = node('button', 'text-button wall-jump', '#' + postLabel(p));
     jump.type = 'button';
     jump.addEventListener('click', () => setViewMode('timeline', postLabel(p)));
@@ -398,7 +407,7 @@
       if (sequence === pageSequence) { $('result-count').textContent = '帖子载入失败：' + error.message + '。点击下方按钮重试。'; $('load-more').hidden = false; }
     } finally { if (sequence === pageSequence) { pageBusy = false; $('load-more').disabled = false; } }
   }
-  for (const id of filterIds) $(id).addEventListener(id === 'search' ? 'input' : 'change', () => { shown = 40; if (remote) loadPage(false); else render(); remember(); });
+  for (const id of filterIds) $(id).addEventListener(id === 'search' ? 'input' : 'change', () => { if (id === 'type-filter') preWallFilter = null; shown = 40; if (remote) loadPage(false); else render(); remember(); });
   $('view-timeline')?.addEventListener('click', () => setViewMode('timeline'));
   $('view-wall')?.addEventListener('click', () => setViewMode('wall'));
   $('load-more').addEventListener('click', () => { if (remote) { loadPage(true); return; } shown += 40; render(); remember(); });

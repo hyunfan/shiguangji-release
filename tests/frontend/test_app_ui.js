@@ -1561,3 +1561,34 @@ test('sidebar sort, recent-saved fallback, inline queue clear, job dismiss, open
   assert.equal(app.posts()[2].body.operation,'disk_usage');
   assert.match(app.get('storage-result').textContent,/3\.00 GiB/);
 });
+
+test('pinning floats favorite account to top, fill-incomplete populates queue and new-files zip link tracks filters',async()=>{
+  const app=createApp({users:['first','second'],handler:(call,server)=>{
+    if(call.path==='/api/state')return response({token:server.token,capabilities:['task_queue','recent_new_files','download_new_files'],stages:{},
+      job:{...idleJob(),username:'first',status:'complete'},recent_new_files_count:2});
+    if(call.path==='/api/collections')return response([
+      {...server.manifests.get('first'),counts:{posts:5,saved:5,missing:0}},
+      {...server.manifests.get('second'),counts:{posts:8,saved:2,missing:6}},
+    ]);
+    if(call.path==='/api/recent-new-files')return response({items:[
+      {handle:'first',path:'media/1.jpg',kind:'image',post_id:'1'},
+      {handle:'second',path:'media/2.mp4',kind:'video',post_id:'2'},
+    ],total:2,accounts:[{handle:'first',count:1},{handle:'second',count:1}]});
+  }});
+  await settle();
+  // Pin 'second' -> floats above 'first' in sidebar
+  await app.clickUser('second');
+  await app.get('pin-collection-btn').fire('click');
+  assert.equal(app.get('pin-collection-btn').textContent,'★');
+  assert.match(app.get('library').children[0].textContent,/★.*@second/);
+  // Fill incomplete button fills only accounts with missing > 0
+  assert.equal(app.get('fill-incomplete-btn').hidden,false);
+  await app.get('fill-incomplete-btn').fire('click');
+  assert.equal(app.get('queue-input').value,'second');
+  // New files ZIP download link tracks active mode & kind filter
+  await app.get('recent-new-files-btn').fire('click');await settle();
+  assert.equal(app.get('new-files-download-zip').hidden,false);
+  assert.match(app.get('new-files-download-zip').href,/mode=recent.*kind=all/);
+  await app.get('new-files-filter-video').fire('click');
+  assert.match(app.get('new-files-download-zip').href,/mode=recent.*kind=video/);
+});

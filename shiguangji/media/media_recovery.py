@@ -110,7 +110,9 @@ class RecoveryEngine:
         self.discover = discover
         if common_crawl is None:
             from shiguangji.sources.commoncrawl_source import CommonCrawlSource
-            common_crawl = CommonCrawlSource(self.http.fetch, self.http.check, collector.log, max_indexes=collector.options.get('cc_indexes', 6))
+            common_crawl = CommonCrawlSource(self.http.fetch, self.http.check, collector.log,
+                                             max_indexes=collector.options.get('cc_indexes', 6),
+                                             cache_dir=getattr(collector, 'folder', None).parent if getattr(collector, 'folder', None) else None)
         self.cc = common_crawl
         self.max_bytes = int(collector.options.get('max_media_mb', 512)) * 1024 * 1024
         self.stats = {'recovered': 0, 'cached': 0, 'checked': 0, 'requests': 0}

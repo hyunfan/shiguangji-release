@@ -38,17 +38,36 @@
       child.hidden = Boolean(q && !haystack.includes(q));
     }
   }
+  function updatePinButton() {
+    const btn = $('pin-collection-btn');
+    const pinned = Boolean(state.selected && state.pinned.has(state.selected));
+    btn.classList.toggle('pinned', pinned);
+    btn.textContent = pinned ? '★' : '☆';
+    btn.setAttribute('aria-label', pinned ? '取消置顶收藏' : '置顶收藏此博主');
+    btn.title = pinned ? '取消置顶收藏' : '置顶收藏此博主';
+  }
+  function updateFillIncompleteButton() {
+    const btn = $('fill-incomplete-btn');
+    const plat = App.inputPlatform();
+    const matches = (state.libraryItems || []).filter(m => (plat === 'instagram' ? isInstagram(m.username) : !isInstagram(m.username)) && (m.counts?.missing || 0) > 0);
+    btn.hidden = !state.supportsQueue || !matches.length;
+    if (matches.length) btn.textContent = `填入有缺失媒体的合集（${Math.min(100, matches.length)} 个）`;
+  }
   function renderLibraryList() {
     const items = [...(state.libraryItems || [])], sort = $('library-sort').value || 'recent';
     if (sort === 'saved') items.sort((a, b) => (b.counts?.saved || 0) - (a.counts?.saved || 0));
     else if (sort === 'missing') items.sort((a, b) => (b.counts?.missing || 0) - (a.counts?.missing || 0));
     else if (sort === 'name') items.sort((a, b) => displayName(a.username).localeCompare(displayName(b.username)));
+    if (state.pinned.size) items.sort((a, b) => Number(state.pinned.has(b.username)) - Number(state.pinned.has(a.username)));
     const list = $('library'); list.replaceChildren();
     if (!items.length) list.append(el('p', 'hint', '整理后的合集会保存在这里。'));
     items.forEach(m => {
       const b = el('button', 'library-item' + (m.username === state.selected ? ' active' : ''));
       const top = el('div', 'library-item-top');
-      top.append(el('strong', '', (isInstagram(m.username) ? '' : 'X ') + displayName(m.username)));
+      const label = el('strong');
+      if (state.pinned.has(m.username)) label.append(el('span', 'pin-star', '★'));
+      label.append(document.createTextNode ? document.createTextNode((isInstagram(m.username) ? '' : 'X ') + displayName(m.username)) : el('span', '', (isInstagram(m.username) ? '' : 'X ') + displayName(m.username)));
+      top.append(label);
       if (m.task_summary) { const badge = el('span'); statusBadge(badge, m.task_summary); top.append(badge); }
       const sub = el('div', 'library-item-sub');
       sub.append(el('span', '', `${m.counts.posts} 条帖子 · ${m.task_summary ? m.task_summary.result_label : App.resultStatus(m)}`));
@@ -61,6 +80,7 @@
       list.append(b);
     });
     applyLibraryFilter();
+    updateFillIncompleteButton();
   }
   async function library() {
     const sequence = ++state.librarySequence, generation = state.cacheGeneration, items = await api('/api/collections');
@@ -84,6 +104,7 @@
     state.selectedSummary = m.task_summary || null; const empty = state.selectedPosts === 0; App.discoveryControl();
     if (state.closeAddOnLoad) { $('add-account').open = false; state.closeAddOnLoad = false; }
     $('welcome').hidden = true; $('collection').hidden = false;
+    updatePinButton();
     const newFiles = Array.isArray(m.last_run?.new_media_files) ? m.last_run.new_media_files : [];
     const newTotal = Math.max(newFiles.length, Number(m.last_run?.new_media_total) || 0);
     state.collectionNewFiles = newFiles; state.collectionNewTotal = newTotal;
@@ -179,6 +200,14 @@
       btn.classList.toggle('active', filter === key);
     }
     const filtered = scoped.filter(it => filter === 'all' || (filter === 'video' ? it.kind === 'video' : it.kind !== 'video'));
+    const dlZip = $('new-files-download-zip');
+    dlZip.hidden = !state.supportsDownloadNewFiles || !filtered.length;
+    if (!dlZip.hidden) {
+      const query = `mode=${encodeURIComponent(mode)}&kind=${encodeURIComponent(filter)}&account=${encodeURIComponent(isAll ? account : 'all')}`
+        + (mode === 'single' && handle ? `&handle=${encodeURIComponent(handle)}` : '');
+      dlZip.href = '/api/download-new-files?' + query;
+      dlZip.textContent = `打包下载（${Math.min(300, filtered.length)}）↓`;
+    }
     const grid = $('new-files-grid');
     grid.replaceChildren();
     const emptyBox = $('new-files-empty');
@@ -322,6 +351,25 @@
   }
   $('library-filter').addEventListener('input', applyLibraryFilter);
   $('library-sort').addEventListener('change', renderLibraryList);
+  $('pin-collection-btn').addEventListener('click', () => {
+    if (!state.selected) return;
+    if (state.pinned.has(state.selected)) state.pinned.delete(state.selected);
+    else state.pinned.add(state.selected);
+    try { localStorage.setItem('wayback-pinned', JSON.stringify([...state.pinned])); } catch {}
+    updatePinButton();
+    renderLibraryList();
+  });
+  $('fill-incomplete-btn').addEventListener('click', () => {
+    const plat = App.inputPlatform();
+    const matches = (state.libraryItems || [])
+      .filter(m => (plat === 'instagram' ? isInstagram(m.username) : !isInstagram(m.username)) && (m.counts?.missing || 0) > 0)
+      .sort((a, b) => (b.counts?.missing || 0) - (a.counts?.missing || 0))
+      .slice(0, 100);
+    if (!matches.length) return;
+    $('queue-input').value = matches.map(m => (isInstagram(m.username) ? m.username.slice(11) : m.username)).join('\n');
+    $('queue-message').textContent = `已填入 ${matches.length} 个存在未恢复媒体的合集，点击“加入队列”即可按最新策略批量补全。`;
+    $('queue-message').hidden = false;
+  });
   $('new-files-mode-recent').addEventListener('click', () => loadNewFilesFeed('recent'));
   $('new-files-mode-saved').addEventListener('click', () => loadNewFilesFeed('saved'));
   $('new-files-close').addEventListener('click', () => { $('new-files-dialog').close(); });
@@ -385,5 +433,5 @@
       await App.poll(true);
     }
   });
-  Object.assign(App, {select, choose, library, load, openNewFiles, openRecentNewFiles, renderNewFiles, applyLibraryFilter});
+  Object.assign(App, {select, choose, library, load, openNewFiles, openRecentNewFiles, renderNewFiles, applyLibraryFilter, updateFillIncompleteButton});
 })();

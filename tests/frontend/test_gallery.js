@@ -538,4 +538,11 @@ test('media wall view renders saved tiles, opens lightbox and jumps back to time
   assert.equal(g.get('timeline').className,'');
   assert.equal(g.get('search').value,'999');
   assert.equal(articles(g).length,1);
+  // Switching from timeline (all) -> wall (auto saved) -> timeline restores all
+  g.get('search').value='';g.get('search').fire('input');
+  g.get('type-filter').value='all';g.get('type-filter').fire('change');
+  g.get('view-wall').fire('click');
+  assert.equal(g.get('type-filter').value,'saved');
+  g.get('view-timeline').fire('click');
+  assert.equal(g.get('type-filter').value,'all');
 });

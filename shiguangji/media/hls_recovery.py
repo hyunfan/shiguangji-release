@@ -1,4 +1,5 @@
 """Restore bounded, unencrypted VOD playlists for one explicit X video asset."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.client import HTTPException
 import json
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from shiguangji import APP_ROOT
@@ -133,15 +135,26 @@ class _SegmentCache:
         self.folder.mkdir(parents=True, exist_ok=True)
         self.ledger_path = self.folder / 'segments.json'
         self.ledger = {k: v for k, v in read_json(self.ledger_path).items() if isinstance(v, dict)}
+        self.lock = threading.RLock()
+        self._dirty = 0
 
-    def fetch(self, url, limit, stamp=''):
+    def flush(self):
+        with self.lock:
+            if self._dirty:
+                atomic_write_text(self.ledger_path, json.dumps(self.ledger), sync=False)
+                self.collector.setting('hls_segments', str(int(self.collector.setting('hls_segments') or 0) + self._dirty))
+                self._dirty = 0
+
+    def fetch(self, url, limit, stamp='', *, defer_flush=False):
         if limit <= 0:
             raise ArchiveError('视频总大小超过限制。', reason='too_large')
         if asset(url) != asset(self.anchor):
             raise ArchiveError('分片身份不一致。', reason='hls_unsupported')
         endpoint = replay(stamp, url) if stamp else url
         key = hashlib.sha256(endpoint.encode()).hexdigest()
-        path, receipt = self.folder / (key + '.bin'), self.ledger.get(key, {})
+        path = self.folder / (key + '.bin')
+        with self.lock:
+            receipt = dict(self.ledger.get(key, {}))
         if path.is_file() and path.stat().st_size <= limit and receipt.get('sha256'):
             data = path.read_bytes()
             if len(data) <= limit and hashlib.sha256(data).hexdigest() == receipt['sha256']:
@@ -155,9 +168,13 @@ class _SegmentCache:
         elif not (data[0] == 0x47 or bytes(data[4:8]) in {b'ftyp', b'styp', b'moof', b'moov', b'sidx'}):
             raise ArchiveError('返回的不是视频分片。', reason='invalid_media')
         atomic_write_bytes(path, bytes(data), sync=False)
-        self.ledger[key] = {'sha256': hashlib.sha256(data).hexdigest(), 'source_url': actual}
-        atomic_write_text(self.ledger_path, json.dumps(self.ledger), sync=False)
-        self.collector.setting('hls_segments', str(int(self.collector.setting('hls_segments') or 0) + 1))
+        with self.lock:
+            self.ledger[key] = {'sha256': hashlib.sha256(data).hexdigest(), 'source_url': actual}
+            self._dirty += 1
+            if not defer_flush or self._dirty >= 8:
+                atomic_write_text(self.ledger_path, json.dumps(self.ledger), sync=False)
+                self.collector.setting('hls_segments', str(int(self.collector.setting('hls_segments') or 0) + self._dirty))
+                self._dirty = 0
         if hasattr(self.collector, 'budget'):
             self.collector.budget.last_saved = time.monotonic()
         return bytes(data), actual
@@ -275,17 +292,40 @@ def _write_tracks(collector, cache, url, stamp, playlist, cap):
                     name = f'init-{track_index}.mp4'
                     atomic_write_bytes(cache.folder / name, data, sync=False)
                     lines.append(f'#EXT-X-MAP:URI="{name}"')
-                for index, (segment, duration) in enumerate(plan['segments']):
-                    collector.client.check()
-                    data, actual = cache.fetch(segment, min(64 * 1024 ** 2, cap - total), stamp)
-                    total += len(data)
-                    sources.append(actual)
-                    if total > cap:
-                        raise ArchiveError('视频总大小超过限制。', reason='too_large')
-                    name = f'part-{track_index}-{index}.' + ('m4s' if plan['initial'] else 'ts')
-                    atomic_write_bytes(cache.folder / name, data, sync=False)
-                    lines.extend([f'#EXTINF:{duration},', name])
-                    collector.log(f'HLS 已读取分片 {index + 1}/{len(plan["segments"])}')
+                segments = plan['segments']
+                parallel_live = not stamp and len(segments) >= 4
+                try:
+                    if parallel_live:
+                        for start in range(0, len(segments), 4):
+                            collector.client.check()
+                            chunk = segments[start:start + 4]
+                            seg_limit = min(64 * 1024 ** 2, max(1, cap - total))
+                            with ThreadPoolExecutor(max_workers=len(chunk)) as pool:
+                                fetched = list(pool.map(lambda s: cache.fetch(s[0], seg_limit, '', defer_flush=True), chunk))
+                            for offset, ((_, duration), (data, actual)) in enumerate(zip(chunk, fetched)):
+                                index = start + offset
+                                total += len(data)
+                                sources.append(actual)
+                                if total > cap:
+                                    raise ArchiveError('视频总大小超过限制。', reason='too_large')
+                                name = f'part-{track_index}-{index}.' + ('m4s' if plan['initial'] else 'ts')
+                                atomic_write_bytes(cache.folder / name, data, sync=False)
+                                lines.extend([f'#EXTINF:{duration},', name])
+                            collector.log(f'HLS 已读取分片 {min(start + len(chunk), len(segments))}/{len(segments)}')
+                    else:
+                        for index, (segment, duration) in enumerate(segments):
+                            collector.client.check()
+                            data, actual = cache.fetch(segment, min(64 * 1024 ** 2, cap - total), stamp, defer_flush=True)
+                            total += len(data)
+                            sources.append(actual)
+                            if total > cap:
+                                raise ArchiveError('视频总大小超过限制。', reason='too_large')
+                            name = f'part-{track_index}-{index}.' + ('m4s' if plan['initial'] else 'ts')
+                            atomic_write_bytes(cache.folder / name, data, sync=False)
+                            lines.extend([f'#EXTINF:{duration},', name])
+                            collector.log(f'HLS 已读取分片 {index + 1}/{len(segments)}')
+                finally:
+                    cache.flush()
                 lines.append('#EXT-X-ENDLIST')
                 local = cache.folder / f'track-{track_index}.m3u8'
                 atomic_write_text(local, '\n'.join(lines) + '\n', sync=False)
