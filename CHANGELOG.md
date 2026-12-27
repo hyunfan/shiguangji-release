@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.39.0 · 2026-12-27
+
+- 全方位倍增媒体寻找、收集补全与全库汇总能力：
+  - **多源历史镜像与 Common Crawl 页面发现引擎**（`mirror_archives.py`、`commoncrawl_source.py`）：在遵守公开归档边界与严格作者/帖子 ID 核验的前提下，新增 Wayback 历史镜像与 Nitter 快照检索（覆盖 `api.fxtwitter.com`、`api.vxtwitter.com`、`nitter.net`、`xcancel.com`、`fxtwitter.com`、`vxtwitter.com`、`fixupx.com`，采用单次隔离探测不污染主 CDX 冷却，并支持断点续查）以及 `CommonCrawlSource.discover_account_pages()` 账号级帖子与 WARC 网页提取；同时解锁 `ArchivedSources` 与 `RecoveryEngine.archived_metadata()` 对缺失普通照片的历史嵌入恢复，并扩充 `post_recovery.py` 单批补全上限至 40 条（启用 `fast_stop` 与 8 次连续现网 404 死号熔断直达历史存档）。
+  - **多线程受控并发下载与 Instagram 增强**：为 `RunBudget` 与 `RetryPolicy` 补齐线程安全 `RLock`；`Collector.download_media()` 启用 3 路受控并发下载多图、`RecoveryEngine._run_window()` 现网快路径启用 4 路并发下载直链图片；Instagram 归档新增 `m.instagram.com` 历史主页探测与多源开启时的现网直链兜底。
+  - **全库「⊞ 媒体汇总中心」**（`media_hub.py`、`GET /api/media-hub`、`GET /api/media-hub/export`）：按 `manifest.json` 文件指纹增量缓存秒级汇总全库所有已保存图片与视频（自动折叠配对视频封面并保留最高清视频版本）；支持全库关键词检索、按类型/博主/来源筛选、按发帖时间或文件大小排序、基于 SHA-256 的跨博主自动去重（标出重复份数与归属博主）、分页加载、一键定位到原帖以及筛选结果一键打包 `ZIP_STORED` 导出（兼容 115 网盘云端读取）。
+
 ## 1.38.0 · 2026-12-27
 
 - 消除已保存视频与视频封面的重复展示：

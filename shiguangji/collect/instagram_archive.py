@@ -42,7 +42,7 @@ class InstagramCollector:
                          'discovery': {'posts_before': len(self.before), 'text_before': sum(bool(p['text']) for p in self.before),
                                        'resource_captures': 0, 'queried_hosts': 0, 'failed_hosts': 0}}
         self.store.db.execute("CREATE TABLE IF NOT EXISTS instagram_queries(url TEXT PRIMARY KEY, kind TEXT, status TEXT DEFAULT 'pending', resume TEXT DEFAULT '', error TEXT DEFAULT '')")
-        for host in ('www.instagram.com', 'instagram.com', 'instagr.am'):
+        for host in ('www.instagram.com', 'instagram.com', 'm.instagram.com', 'instagr.am'):
             for suffix in ('', '/'):
                 self.add_query(f'https://{host}/{self.name}{suffix}', 'profile')
         for link in self.options.get('instagram_links', []):
@@ -217,11 +217,26 @@ class InstagramCollector:
                             break
                         except ArchiveError as e:
                             failures.append(failure_kind(e))
+                    if m['status'] != 'saved' and self.options.get('multi_source'):
+                        from shiguangji.sources.source_http import SourceClient
+                        live = SourceClient(self.stop, self.log, self.options.get('proxy', ''), budget=self.budget)
+                        live.retry_policy = self.retry_policy
+                        for url in m['urls'][:3]:
+                            if not media_item(url, m['kind']):
+                                continue
+                            try:
+                                result = live.download(url, media_destination(self.folder, p, m), int(self.options.get('max_media_mb', 512)) * 1024 * 1024)
+                                m.update(status='saved', path=result['file'].relative_to(self.folder).as_posix(), bytes=result['bytes'],
+                                         sha256=result['sha256'], source_url=result['archive_url'], source='live_cdn', checked_at=now(), error='', error_kind='')
+                                self.budget.saved(m['path'])
+                                break
+                            except ArchiveError as e:
+                                failures.append(failure_kind(e))
                     if m['status'] != 'saved':
                         network = any(x != 'not_found' for x in failures)
                         m.update(status='missing', error_kind='network' if network or truncated else 'not_indexed', checked_at=now(),
                                  error='来源暂不可用，稍后可重试。' if network else '已查范围未找到可下载的历史媒体。')
-                    m['recovery_checks'] = [{'source': 'wayback', 'status': 'saved' if m['status'] == 'saved' else 'failed' if m['error_kind'] == 'network' else 'not_found',
+                    m['recovery_checks'] = [{'source': m.get('source') or 'wayback', 'status': 'saved' if m['status'] == 'saved' else 'failed' if m['error_kind'] == 'network' else 'not_found',
                                              'checked_at': now(), 'message': m.get('error', '')}]
                 finally:
                     self.store.save_post(p)

@@ -7,7 +7,8 @@
     stateGeneration: 0, cacheGeneration: 0, loadSequence: 0, librarySequence: 0, needsCollections: true, storageRevision: '',
     supportsMultiSource: false, supportsDiscovery: false, supportsRepair: false, supportsAuto: false,
     supportsDelete: false, supportsDesktopLauncher: false, supportsIdentity: false, supportsPagination: false, supportsQueue: false,
-    supportsRecentNewFiles: false, supportsRecentSaved: false, supportsDownloadNewFiles: false, supportsOpenFolder: false, recentNewFilesCount: 0,
+    supportsRecentNewFiles: false, supportsRecentSaved: false, supportsDownloadNewFiles: false, supportsOpenFolder: false, supportsMediaHub: false, recentNewFilesCount: 0,
+    mediaHub: {offset: 0, total: 0, hasMore: false, loading: false, seq: 0, searchTimer: null, accountsKey: ''},
     jobRunning: false, jobHandle: '', jobRunId: '', jobExpanded: false, jobDismissKey: '', jobNewFiles: [], jobNewTotal: 0, actionPending: false, queueSubmission: null, cloudFormReady: false,
     libraryItems: [], pinned: new Set(),
     selected: '', preferred: '', selectedPosts: null, selectedCollecting: false, selectedSummary: null,
@@ -43,6 +44,7 @@
   function formatBytes(value) {
     const n = Number(value);
     if (!Number.isFinite(n) || n <= 0) return '';
+    if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
     if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
     if (n >= 1024) return (n / 1024).toFixed(0) + ' KB';
     return n + ' B';

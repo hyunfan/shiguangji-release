@@ -14,6 +14,7 @@ from shiguangji.core.app_version import VERSION
 from shiguangji.platforms.platform_accounts import account_info, collection_key as username
 from shiguangji.storage.collection_export import zip_is_current
 from shiguangji.storage.collection_reader import post_page, read_document, read_summary
+from shiguangji.storage.media_hub import build_media_hub_zip, query_media_hub
 from shiguangji.storage.recent_new_files import read_recent_new_files, read_recent_saved_media, recent_new_files_count
 from shiguangji.storage.storage_policy import settings as storage_settings
 from shiguangji.system.reliability import settings as reliability_settings
@@ -22,7 +23,7 @@ from shiguangji.web.files import STATIC_FILES, collection_file
 
 CAPABILITIES = ["reliability", "repair", "force_recheck", "restart_recovery", "multi_source", "post_discovery",
                 "bounded_batches", "auto_batches", "delete_collection", "prevent_sleep", "account_identity", "task_history"]
-LATER_CAPABILITIES = ['auto_alias_search', 'task_status', 'task_queue', 'instagram', 'post_pagination', 'new_files_viewer', 'recent_new_files', 'recent_saved_media', 'download_new_files']
+LATER_CAPABILITIES = ['auto_alias_search', 'task_status', 'task_queue', 'instagram', 'post_pagination', 'new_files_viewer', 'recent_new_files', 'recent_saved_media', 'download_new_files', 'media_hub']
 
 
 def query(h):
@@ -59,6 +60,31 @@ def recent_new_files(h, env, path):
 
 def recent_saved_media(h, env, path):
     return h.json(read_recent_saved_media(env.TASKS.base))
+
+
+def media_hub(h, env, path):
+    return h.json(query_media_hub(env.TASKS.base, query(h)))
+
+
+def media_hub_export(h, env, path):
+    params = query(h)
+    tmp_path = None
+    try:
+        tmp_path, added, _ = build_media_hub_zip(
+            env.TASKS.base,
+            params,
+            collection_file_fn=collection_file,
+            open_media_fn=env.open_media,
+        )
+        if tmp_path is None or not added:
+            return h.json({'error': '当前筛选条件下没有可导出的媒体文件。'}, 404)
+        acct = (params.get('account') or 'all').strip()
+        safe_acct = username(acct) if acct and acct.lower() != 'all' else 'all'
+        zip_name = f'shiguangji-hub-{safe_acct}.zip'
+        return h.file(tmp_path, attachment=zip_name, mime='application/zip')
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def download_new_files(h, env, path):
@@ -288,6 +314,8 @@ EXACT = {
     "/api/recent-new-files": recent_new_files,
     "/api/recent-saved-media": recent_saved_media,
     "/api/download-new-files": download_new_files,
+    "/api/media-hub": media_hub,
+    "/api/media-hub/export": media_hub_export,
 }
 # Checked in order after the exact routes; the first matching prefix wins.
 PREFIXES = (

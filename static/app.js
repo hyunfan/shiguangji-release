@@ -117,7 +117,9 @@
       state.supportsRecentSaved = has('recent_saved_media');
       state.supportsDownloadNewFiles = has('download_new_files');
       state.supportsOpenFolder = has('open_folder');
+      state.supportsMediaHub = has('media_hub');
       state.recentNewFilesCount = Number(s.recent_new_files_count) || 0;
+      $('media-hub-btn').hidden = !state.supportsMediaHub;
       const recentBtn = $('recent-new-files-btn');
       recentBtn.hidden = !state.supportsRecentNewFiles;
       recentBtn.classList.toggle('has-new', state.recentNewFilesCount > 0);
@@ -261,6 +263,7 @@
     $('job-panel').classList.toggle('job-compact', !state.jobRunning && !state.jobExpanded);
     $('job-expand-toggle').textContent = state.jobExpanded ? '收起 ▴' : '展开详情 ▾';
   });
+  $('media-hub-btn').addEventListener('click', () => { App.openMediaHub(); });
   $('recent-new-files-btn').addEventListener('click', () => { App.openRecentNewFiles(); });
   $('collection-new-files-btn').addEventListener('click', () => {
     if (state.selected && state.collectionNewFiles.length) App.openNewFiles(state.selected, state.collectionNewFiles, state.collectionNewTotal);

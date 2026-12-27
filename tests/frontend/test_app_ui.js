@@ -197,7 +197,7 @@ function createApp({handler,preferred='',users=['alice','bob'],capabilities=['re
   const get=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
   get('max-pages').value='0';get('max-media-mb').value='512';get('form-error').hidden=true;
   get('cc-indexes').value='6';get('multi-source').checked=true;get('common-crawl').checked=true;get('public-mirrors').checked=true;
-  get('auto-continue').checked=true;
+  get('auto-continue').checked=true;get('hub-dedupe').checked=true;
   get('history-panel').hidden=true;
   const server={token:'token-before',job:idleJob(),users:[...users],manifests:new Map(users.map(name=>[name,manifest(name)]))};
   const defaultResponse=call=>{
@@ -1610,4 +1610,43 @@ test('new-files modal collapses paired video cover onto video poster while prese
   assert.equal(videoEl.tagName,'video');
   assert.equal(videoEl.poster,'/collections/alice/media/c1.jpg');
   assert.match(app.get('new-files-grid').children[1].textContent,/视频封面/);
+});
+
+test('media hub modal displays library stats, filters, dedupe badge, export zip href, load-more and locate-post',async()=>{
+  const hubCalls=[];
+  const app=createApp({users:['alice','bob'],handler:(call,server)=>{
+    if(call.path==='/api/state')return response({token:server.token,capabilities:['media_hub','recent_new_files'],stages:{},
+      job:{...idleJob(),username:'alice',status:'complete'}});
+    if(call.path.startsWith('/api/media-hub?')){
+      hubCalls.push(call.path);
+      const isSecond=call.path.includes('offset=60');
+      return response({
+        items:isSecond
+          ?[{handle:'bob',display_username:'bob',path:'media/p2.jpg',kind:'image',is_cover:false,poster_path:'',bytes:2048,source:'common_crawl',post_id:'202',text:'second page'}]
+          :[{handle:'alice',display_username:'alice',path:'media/v1.mp4',kind:'video',is_cover:false,poster_path:'media/c1.jpg',bytes:5242880,source:'wayback',post_id:'101',text:'hub video',duplicate_count:2,duplicate_handles:['bob']}],
+        total:61,offset:isSecond?60:0,limit:60,has_more:!isSecond,
+        summary:{collections:2,total_media:62,unique_media:61,duplicate_items:1,images:40,videos:22,total_bytes:1073741824,missing_total:5,sources:{wayback:50,live_cdn:10,common_crawl:2,hls:0,other:0}},
+        accounts:[{handle:'alice',media:40},{handle:'bob',media:22}],
+      });
+    }
+  }});
+  await settle();
+  assert.equal(app.get('media-hub-btn').hidden,false);
+  await app.get('media-hub-btn').fire('click');await settle();
+  assert.equal(app.get('media-hub-dialog').open,true);
+  assert.equal(app.get('hub-stats').children.length,5);
+  assert.match(app.get('hub-stats').textContent,/1\.00 GB/);
+  assert.equal(app.get('hub-grid').children.length,1);
+  assert.match(app.get('hub-grid').children[0].textContent,/含 2 处同文件/);
+  assert.equal(app.get('hub-export-zip').hidden,false);
+  assert.match(app.get('hub-export-zip').href,/\/api\/media-hub\/export\?.*dedupe=1/);
+  assert.equal(app.get('hub-load-more').hidden,false);
+  // Load more appends second page
+  await app.get('hub-load-more').fire('click');await settle();
+  assert.equal(app.get('hub-grid').children.length,2);
+  // Changing kind filter reloads with kind=video
+  app.get('hub-kind').value='video';
+  await app.get('hub-kind').fire('change');await settle();
+  assert.match(hubCalls.at(-1),/kind=video/);
+  assert.match(app.get('hub-export-zip').href,/kind=video/);
 });

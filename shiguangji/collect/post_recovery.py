@@ -44,20 +44,35 @@ def recover_posts(collector):
     if hasattr(collector, 'client') and hasattr(collector.client, 'text_with_meta'):
         archived_embeds = ArchivedSources(
             lambda url, limit: collector.client.text_with_meta(url, limit=limit),
-            http.check, collector.log, max_queries=4, max_captures=1,
+            http.check, collector.log, max_queries=5, max_captures=1,
         )
+    live_dead_streak = 0
+    live_disabled = False
     for post in candidates:
         if report['checked']>=12 or time.monotonic()-start>=90:break
         http.check();collector.visit_post('content',post)
         before=len(post['media'])
         try:
-            items=discover(post,http.fetch,http.check,collector.log,
-                           enable_mirrors=collector.options.get('public_mirrors',True),recover_text=True)
+            items = []
+            if not live_disabled:
+                prev_checks = dict(post.get('source_checks', {}))
+                items = discover(post, http.fetch, http.check, collector.log,
+                                 enable_mirrors=collector.options.get('public_mirrors', True),
+                                 recover_text=True, fast_stop=True)
+                cur_statuses = {r.get('status') for s, r in post.get('source_checks', {}).items()
+                                if r is not prev_checks.get(s) and isinstance(r, dict)}
+                if items or post.get('text') or (cur_statuses & {'found', 'no_media'}):
+                    live_dead_streak = 0
+                elif 'not_found' in cur_statuses and cur_statuses <= {'not_found', 'unavailable', 'restricted'}:
+                    live_dead_streak += 1
+                    if live_dead_streak >= 8:
+                        live_disabled = True
+                        collector.log('正文补取：现网接口连续 8 条失效，本批后续直接转查 Wayback 历史嵌入归档。')
             fresh=blank_post(post['id'],post['username']);fresh['media']=items
             if (not post.get('text') and not items and post.get('content_reason') != 'restricted'
                     and archived_embeds is not None
                     and (not getattr(collector, 'retry_policy', None) or collector.retry_policy.host_allowed('web.archive.org'))):
-                arch_text, arch_items = archived_embeds.discover_post(post, max_queries=4)
+                arch_text, arch_items = archived_embeds.discover_post(post, max_queries=5)
                 if arch_text:
                     fresh['text'], fresh['text_source'] = arch_text, 'json'
                 if arch_items:

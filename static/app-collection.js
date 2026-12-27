@@ -149,7 +149,8 @@
     else node.fire?.(type);
   }
   async function locatePost(handle, targetId) {
-    $('new-files-dialog').close();
+    if ($('new-files-dialog').open) $('new-files-dialog').close();
+    if ($('media-hub-dialog').open) $('media-hub-dialog').close();
     if (handle && state.selected !== handle) await select(handle);
     const search = $('search');
     if (search && targetId) {
@@ -328,6 +329,160 @@
     const initialMode = state.recentNewFilesCount === 0 && state.supportsRecentSaved ? 'saved' : 'recent';
     return loadNewFilesFeed(initialMode);
   }
+  function mediaHubQuery(offset, limit) {
+    const q = ($('hub-search').value || '').trim();
+    const kind = $('hub-kind').value || 'all';
+    const account = $('hub-account').value || 'all';
+    const source = $('hub-source').value || 'all';
+    const sort = $('hub-sort').value || 'newest_post';
+    const dedupe = $('hub-dedupe').checked ? '1' : '0';
+    return `q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}&account=${encodeURIComponent(account)}`
+      + `&source=${encodeURIComponent(source)}&sort=${encodeURIComponent(sort)}&dedupe=${dedupe}`
+      + `&offset=${encodeURIComponent(String(offset))}&limit=${encodeURIComponent(String(limit))}`;
+  }
+  function renderMediaHubStats(summary) {
+    const box = $('hub-stats');
+    box.replaceChildren();
+    if (!summary) return;
+    const cards = [
+      ['合集总数', String(summary.collections || 0), '已建档账号'],
+      ['已汇总媒体', String(summary.total_media || 0), `图片 ${summary.images || 0} · 视频 ${summary.videos || 0}`],
+      ['去重独立文件', String(summary.unique_media || 0), summary.duplicate_items ? `跨博主重复 ${summary.duplicate_items}` : '无跨博主重复'],
+      ['媒体总占用', formatBytes(summary.total_bytes) || '0 B', `原始链接 ${summary.sources?.live_cdn || 0} · CC ${summary.sources?.common_crawl || 0}`],
+      ['全库待补全', String(summary.missing_total || 0), '可在队列一键补全'],
+    ];
+    for (const [label, value, sub] of cards) {
+      const card = el('div', 'hub-stat');
+      card.append(el('span', '', label), el('strong', '', value), el('small', '', sub));
+      box.append(card);
+    }
+  }
+  function renderMediaHubAccounts(accounts) {
+    const sel = $('hub-account');
+    const key = JSON.stringify((accounts || []).map(a => [a.handle, a.media]));
+    if (state.mediaHub.accountsKey === key) return;
+    const current = sel.value || 'all';
+    sel.replaceChildren();
+    const allOpt = el('option', '', `全部博主（${(accounts || []).length}）`);
+    allOpt.value = 'all';
+    sel.append(allOpt);
+    for (const a of (accounts || [])) {
+      const opt = el('option', '', `${displayName(a.handle)}（${a.media}）`);
+      opt.value = a.handle;
+      sel.append(opt);
+    }
+    sel.value = (accounts || []).some(a => a.handle === current) ? current : 'all';
+    state.mediaHub.accountsKey = key;
+  }
+  function renderMediaHubCard(item) {
+    const url = safeMediaUrl(item.handle, item.path);
+    if (!url) return null;
+    const filename = item.path.split('/').pop() || 'media';
+    const card = el('article', 'new-file-card');
+    const media = el('div', 'new-file-media');
+    if (item.kind === 'video') {
+      const video = el('video');
+      video.src = url; video.controls = true; video.preload = 'metadata'; video.playsInline = true;
+      const posterUrl = item.poster_path ? safeMediaUrl(item.handle, item.poster_path) : '';
+      if (posterUrl) video.poster = posterUrl;
+      media.append(video);
+    } else {
+      const link = el('a', 'new-file-preview');
+      link.href = url; link.target = '_blank'; link.rel = 'noopener';
+      const img = el('img');
+      img.src = url; img.loading = 'lazy';
+      img.alt = item.is_cover ? '视频封面' : '媒体文件';
+      link.append(img);
+      media.append(link);
+    }
+    if (item.is_cover) media.append(el('span', 'new-file-badge', '视频封面'));
+    else if (item.kind === 'video') media.append(el('span', 'new-file-badge', '视频'));
+    const dl = el('a', 'media-download', '下载 ↓');
+    dl.href = url; dl.download = filename;
+    media.append(dl);
+    const body = el('div', 'new-file-body');
+    body.append(el('div', 'new-file-account', displayName(item.handle)));
+    const meta = el('div', 'new-file-meta');
+    meta.append(el('span', 'source-tag', sourceLabel(item.source, false)));
+    const sizeText = formatBytes(item.bytes);
+    if (sizeText) meta.append(el('span', '', '· ' + sizeText));
+    if (item.created_at) meta.append(el('span', '', '· ' + String(item.created_at).slice(0, 10)));
+    if (Number(item.duplicate_count) > 1) {
+      const dup = el('span', 'dup-badge', `含 ${item.duplicate_count} 处同文件`);
+      if (Array.isArray(item.duplicate_handles) && item.duplicate_handles.length) {
+        dup.title = '同时出现于：' + item.duplicate_handles.map(displayName).join('、');
+      }
+      meta.append(dup);
+    }
+    body.append(meta);
+    if (item.text) body.append(el('p', 'new-file-snippet', item.text));
+    const footer = el('div', 'new-file-actions');
+    const postRef = item.shortcode || item.post_id || '';
+    footer.append(el('span', '', postRef ? '#' + postRef : filename));
+    if (postRef) {
+      const locate = el('button', 'text-button locate-post', '定位到帖子');
+      locate.type = 'button';
+      locate.addEventListener('click', () => locatePost(item.handle, postRef));
+      footer.append(locate);
+    }
+    body.append(footer);
+    card.append(media, body);
+    return card;
+  }
+  async function loadMediaHub(append = false) {
+    if (!state.supportsMediaHub) return;
+    const hub = state.mediaHub;
+    const offset = append ? hub.offset : 0;
+    const seq = ++hub.seq;
+    hub.loading = true;
+    const loadMoreBtn = $('hub-load-more');
+    loadMoreBtn.disabled = true;
+    if (!append) {
+      $('hub-result-count').textContent = '正在汇总全库媒体…';
+      $('hub-empty').hidden = true;
+      $('hub-grid').replaceChildren();
+    }
+    try {
+      const data = await api('/api/media-hub?' + mediaHubQuery(offset, 60));
+      if (seq !== hub.seq) return;
+      renderMediaHubStats(data.summary);
+      renderMediaHubAccounts(data.accounts);
+      const items = Array.isArray(data.items) ? data.items : [];
+      const grid = $('hub-grid');
+      if (!append) grid.replaceChildren();
+      for (const item of items) {
+        const card = renderMediaHubCard(item);
+        if (card) grid.append(card);
+      }
+      hub.offset = offset + items.length;
+      hub.total = Number(data.total) || 0;
+      hub.hasMore = Boolean(data.has_more);
+      $('hub-empty').hidden = hub.total > 0;
+      $('hub-result-count').textContent = hub.total
+        ? `筛选命中 ${hub.total} 项媒体 · 当前已展示 ${Math.min(hub.offset, hub.total)} 项`
+        : '筛选命中 0 项媒体';
+      loadMoreBtn.hidden = !hub.hasMore;
+      loadMoreBtn.textContent = `加载更多（剩余 ${Math.max(0, hub.total - hub.offset)} 项）`;
+      const exportLink = $('hub-export-zip');
+      exportLink.hidden = hub.total === 0;
+      if (hub.total > 0) {
+        exportLink.href = '/api/media-hub/export?' + mediaHubQuery(0, 500);
+        exportLink.textContent = `导出筛选 ZIP（最多 ${Math.min(500, hub.total)} 项）↓`;
+      }
+    } catch (e) {
+      if (seq === hub.seq) $('hub-result-count').textContent = '读取全库媒体失败：' + e.message;
+    } finally {
+      if (seq === hub.seq) {
+        hub.loading = false;
+        loadMoreBtn.disabled = false;
+      }
+    }
+  }
+  async function openMediaHub() {
+    if (!state.supportsMediaHub) return;
+    if (!$('media-hub-dialog').open) $('media-hub-dialog').showModal();
+    return loadMediaHub(false);
+  }
   async function loadIdentity() {
     const target = state.identityTarget, info = await api('/api/identity/' + encodeURIComponent(target));
     if (target !== state.identityTarget || !$('identity-dialog').open) return;
@@ -402,6 +557,15 @@
   $('new-files-mode-recent').addEventListener('click', () => loadNewFilesFeed('recent'));
   $('new-files-mode-saved').addEventListener('click', () => loadNewFilesFeed('saved'));
   $('new-files-close').addEventListener('click', () => { $('new-files-dialog').close(); });
+  $('media-hub-close').addEventListener('click', () => { $('media-hub-dialog').close(); });
+  $('hub-search').addEventListener('input', () => {
+    clearTimeout(state.mediaHub.searchTimer);
+    state.mediaHub.searchTimer = setTimeout(() => loadMediaHub(false), 200);
+  });
+  for (const id of ['hub-kind', 'hub-account', 'hub-source', 'hub-sort', 'hub-dedupe']) {
+    $(id).addEventListener('change', () => loadMediaHub(false));
+  }
+  $('hub-load-more').addEventListener('click', () => { if (!state.mediaHub.loading && state.mediaHub.hasMore) loadMediaHub(true); });
   for (const [id, key] of [['new-files-filter-all', 'all'], ['new-files-filter-image', 'image'], ['new-files-filter-video', 'video']]) {
     $(id).addEventListener('click', () => {
       if (!state.newFilesModal) return;
@@ -462,5 +626,5 @@
       await App.poll(true);
     }
   });
-  Object.assign(App, {select, choose, library, load, openNewFiles, openRecentNewFiles, renderNewFiles, applyLibraryFilter, updateFillIncompleteButton});
+  Object.assign(App, {select, choose, library, load, openNewFiles, openRecentNewFiles, openMediaHub, loadMediaHub, renderNewFiles, applyLibraryFilter, updateFillIncompleteButton});
 })();

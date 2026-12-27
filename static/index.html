@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>时光集 · X / Instagram 存档整理</title><link rel="stylesheet" href="/static/style.css"><script src="/static/gallery.js" defer></script><script src="/static/history.js" defer></script><script src="/static/storage.js" defer></script><script src="/static/app-core.js" defer></script><script src="/static/app-job.js" defer></script><script src="/static/app-collection.js" defer></script><script src="/static/app.js" defer></script></head>
 <body>
-<header class="topbar"><a class="brand" href="/">时光集<span>WAYBACK LIBRARY</span></a><div class="topbar-right"><button id="recent-new-files-btn" class="secondary small recent-new-btn" type="button" hidden>✦ 新增文件</button><span class="local-label">本地媒体库</span></div></header>
+<header class="topbar"><a class="brand" href="/">时光集<span>WAYBACK LIBRARY</span></a><div class="topbar-right"><button id="media-hub-btn" class="secondary small media-hub-btn" type="button" hidden>⊞ 媒体汇总</button><button id="recent-new-files-btn" class="secondary small recent-new-btn" type="button" hidden>✦ 新增文件</button><span class="local-label">本地媒体库</span></div></header>
 <section id="connection-panel" class="connection-panel" hidden aria-live="polite" aria-labelledby="connection-title">
   <strong id="connection-title">暂时无法连接本机工具</strong>
   <p id="connection-help" class="hint"></p>
@@ -179,6 +179,26 @@
   </div>
   <div id="new-files-empty" class="empty-results" hidden><p>当前筛选下没有新增文件。</p><button id="new-files-show-saved" class="secondary small" type="button" hidden>查看当前合集已下载媒体</button></div>
   <div id="new-files-grid" class="new-files-grid"></div>
+</dialog>
+<dialog id="media-hub-dialog" class="media-hub-dialog" aria-labelledby="media-hub-title">
+  <div class="new-files-header">
+    <div><h2 id="media-hub-title">全库媒体汇总中心</h2><p id="media-hub-summary" class="hint">跨全部合集统一检索、按内容摘要去重、筛选来源并批量导出。</p></div>
+    <button id="media-hub-close" class="close-button" type="button" aria-label="关闭媒体汇总中心">×</button>
+  </div>
+  <div id="hub-stats" class="hub-stats"></div>
+  <div class="hub-toolbar">
+    <input id="hub-search" class="hub-search" type="search" placeholder="全库搜索博主、帖子正文或 ID…" aria-label="全库搜索媒体" autocomplete="off">
+    <select id="hub-kind" aria-label="按媒体类型筛选"><option value="all">全部类型</option><option value="image">仅图片</option><option value="video">仅视频</option></select>
+    <select id="hub-account" aria-label="按博主筛选"><option value="all">全部博主</option></select>
+    <select id="hub-source" aria-label="按媒体来源筛选"><option value="all">全部来源</option><option value="wayback">Wayback 存档</option><option value="live_cdn">原始媒体链接</option><option value="common_crawl">Common Crawl</option><option value="hls">HLS 合并视频</option><option value="other">其他来源</option></select>
+    <select id="hub-sort" aria-label="按方式排序"><option value="newest_post">最新发帖</option><option value="largest">文件最大</option><option value="oldest_post">最早发帖</option><option value="account">按博主名</option></select>
+    <label class="check-option hub-dedupe-opt"><input id="hub-dedupe" type="checkbox" checked>跨博主去重</label>
+    <a id="hub-export-zip" class="secondary small new-files-zip-btn" hidden>导出筛选 ZIP ↓</a>
+  </div>
+  <div class="hub-result-bar"><span id="hub-result-count" class="hint"></span></div>
+  <div id="hub-empty" class="empty-results" hidden><p>当前筛选条件下没有找到已保存的媒体。</p></div>
+  <div id="hub-grid" class="new-files-grid hub-grid"></div>
+  <button id="hub-load-more" class="secondary wide hub-load-more" type="button" hidden>加载更多媒体</button>
 </dialog>
 <dialog id="identity-dialog" class="identity-dialog" aria-labelledby="identity-title"><h2 id="identity-title">历史用户名</h2><p id="identity-summary" class="hint"></p><p id="identity-search-status" class="hint" aria-live="polite"></p><p class="hint">按数字账号 ID 核对名字。证据日期是资料记录时间，不代表实际改名日期。缺少证据或存在冲突的帖子不会自动归并。</p><div id="identity-list"></div><form id="identity-form"><label for="identity-input">可选：补充额外的旧名线索</label><div class="actions"><input id="identity-input" maxlength="100" placeholder="@旧用户名 或主页链接" autocomplete="off"><button id="identity-add" class="secondary" type="submit">添加待核对</button></div></form><p id="identity-message" class="hint" aria-live="polite"></p><div class="actions"><button id="identity-scan" class="primary" type="button">从本地快照查找</button><button id="identity-close" class="secondary" type="button">关闭</button></div><p class="hint">正常整理会自动搜索本地和网上的身份线索。上面的本地检查不联网，支持暂停和续查；停止检索某个名字会保留已保存内容。</p></dialog>
 <dialog id="delete-dialog" class="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description"><h2 id="delete-title">删除博主</h2><p id="delete-description"></p><p class="hint">只删除本工具保存的这一位博主。会永久删除本地帖子、图片、视频、快照缓存、ZIP 合集及该博主的查询历史，无法撤销；不会操作 X 或 Instagram 账号，也不会删除你另外复制的文件。</p><p id="delete-error" class="error" role="alert" hidden></p><div class="actions"><button id="delete-cancel" class="secondary" type="button" autofocus>取消</button><button id="delete-confirm" class="secondary danger" type="button">确认删除</button></div></dialog>

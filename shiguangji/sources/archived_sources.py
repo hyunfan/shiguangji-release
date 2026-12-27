@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, unquote, urlsplit, urlu
 
 from shiguangji.core.archive_support import now as utc_now
 from shiguangji.core.archive_urls import unescape_urls
-from shiguangji.platforms.extractor import Document, Node, X_HOSTS, original_url, post_id, video_prefix
+from shiguangji.platforms.extractor import Document, Node, X_HOSTS, image_stem, original_url, post_id, video_prefix
 from shiguangji.sources.cancellation import safe_http_url
 from shiguangji.sources.public_sources import _items, _restricted, author_matches, safe_media
 
@@ -15,6 +15,8 @@ CDX = "https://web.archive.org/cdx/search/cdx"
 INDEX_LIMIT = 256 * 1024
 PAGE_LIMIT = 2 * 1024 * 1024
 SYNDICATION_HOSTS = {"cdn.syndication.twimg.com", "syndication.twitter.com", "syndication.twimg.com"}
+NITTER_HOSTS = {"nitter.net", "xcancel.com", "nitter.poast.org"}
+MIRROR_HTML_HOSTS = {"fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com"}
 TRACKING = {"embed_source", "ref_src", "ref_url", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content"}
 _PLAYER = re.compile(r"/i/(?:videos(?:/tweet)?|cards/tfw/v1)/([0-9]+)/?")
 _BLOCKED_CLASSES = {"quote", "quote-big", "quote-card", "quoted-tweet", "tweet-quote", "QuoteTweet"}
@@ -43,8 +45,10 @@ def endpoint_kind(url, pid, handle):
         if u.hostname in X_HOSTS:
             match = _PLAYER.fullmatch(u.path)
             return "player" if match and match[1] == pid else ""
-        if u.hostname == "nitter.net":
+        if u.hostname in NITTER_HOSTS:
             return "nitter" if re.fullmatch(rf"/{re.escape(handle)}/status/{re.escape(pid)}/?", u.path, re.I) else ""
+        if u.hostname in MIRROR_HTML_HOSTS:
+            return "mirror_html" if re.fullmatch(rf"/{re.escape(handle)}/status/{re.escape(pid)}/?", u.path, re.I) else ""
         if u.hostname in {"api.fxtwitter.com", "api.vxtwitter.com"}:
             if re.fullmatch(rf"/{re.escape(handle)}/status/{re.escape(pid)}/?", u.path, re.I):
                 return "fxtwitter" if u.hostname == "api.fxtwitter.com" else "vxtwitter"
@@ -101,6 +105,9 @@ def query_plans(post, observed_urls=()):
     add(f"https://api.vxtwitter.com/{handle}/status/{pid}", "exact")
     add(f"https://api.twitter.com/1.1/statuses/show.json?id={pid}", "prefix")
     add(f"https://nitter.net/{handle}/status/{pid}", "exact")
+    add(f"https://xcancel.com/{handle}/status/{pid}", "exact")
+    add(f"https://fxtwitter.com/{handle}/status/{pid}", "exact")
+    add(f"https://vxtwitter.com/{handle}/status/{pid}", "exact")
     return plans
 
 
@@ -114,13 +121,21 @@ def _same_endpoint(plan, original, pid, handle):
 
 
 def _related(target, candidate):
-    if not candidate or candidate["kind"] not in {"video", "hls"}:
+    if not candidate:
+        return False
+    tkind = target.get("kind")
+    if tkind == "image":
+        if candidate["kind"] != "image":
+            return False
+        tkey = str(target.get("key", ""))
+        return candidate["key"] == tkey or (tkey.startswith("pbs.twimg.com/") and image_stem(candidate["key"]) == image_stem(tkey))
+    if candidate["kind"] not in {"video", "hls"}:
         return False
     key = str(target.get("key", ""))
     return key == candidate["key"] or bool((pfx := video_prefix(key)) and candidate["key"].startswith(pfx))
 
 
-def decoded_media_urls(value):
+def decoded_media_urls(value, *, include_images=False):
     """Decode at most two URL-encoding layers, never evaluate embedded script."""
     if not isinstance(value, str):
         return []
@@ -130,11 +145,19 @@ def decoded_media_urls(value):
             break
         value = decoded
     found = []
-    for token in re.findall(r'''(?<![A-Za-z0-9_.-])(?:(?:https?:)?//)?video\.twimg\.com/[^\s"'<>\\]+''', value):
+    pattern = (r'''(?<![A-Za-z0-9_.-])(?:(?:https?:)?//)?(?:video|pbs)\.twimg\.com/[^\s"'<>\\]+'''
+               if include_images else r'''(?<![A-Za-z0-9_.-])(?:(?:https?:)?//)?video\.twimg\.com/[^\s"'<>\\]+''')
+    allowed = {"video", "hls", "image"} if include_images else {"video", "hls"}
+    for token in re.findall(pattern, value):
         url = token if token.startswith("https://") else "https://" + re.sub(r"^(?:http:)?//", "", token)
         item = safe_media(url)
-        if item and item["kind"] in {"video", "hls"} and url not in found:
+        if item and item["kind"] in allowed and url not in found:
             found.append(url)
+    if include_images:
+        for token in re.findall(r'/pic/(?:orig/)?media(?:%2F|/)([A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp|gif))', value, re.I):
+            url = f"https://pbs.twimg.com/media/{token}"
+            if safe_media(url) and url not in found:
+                found.append(url)
     return found
 
 
@@ -147,17 +170,31 @@ def _own_nodes(node):
             yield from _own_nodes(child)
 
 
-def _nitter_media(raw, pid, handle):
+def _nitter_media(raw, pid, handle, *, include_images=False):
     document = Document(raw)
     containers = [n for n in document.root.walk() if n.has_class("main-tweet")] or [n for n in document.root.walk() if n.has_class("timeline-item")]
     for container in containers[:30]:
         nodes = list(_own_nodes(container))
         for node in nodes:
             href = node.attrs.get("href", "").split("#", 1)[0]
-            href = ("https://twitter.com" + href) if href.startswith("/") else href.replace("https://nitter.net/", "https://twitter.com/")
+            href = ("https://twitter.com" + href) if href.startswith("/") else re.sub(
+                r"^https?://(?:nitter\.net|xcancel\.com|nitter\.poast\.org)/", "https://twitter.com/", href, flags=re.I)
             if post_id(href, handle) == pid:
-                return decoded_media_urls(" ".join(str(v) for n in nodes for v in n.attrs.values()))
+                return decoded_media_urls(" ".join(str(v) for n in nodes for v in n.attrs.values()), include_images=include_images)
     return []
+
+
+def _mirror_html_media(raw, pid, handle, *, include_images=False):
+    document = Document(raw)
+    urls = []
+    for node in document.root.walk():
+        if node.tag == "meta":
+            key = (node.attrs.get("property") or node.attrs.get("name") or "").lower()
+            content = node.attrs.get("content", "")
+            if key in {"og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream",
+                       "og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src"}:
+                urls.extend(decoded_media_urls(content, include_images=include_images))
+    return list(dict.fromkeys(urls))
 
 
 def _parse_json(raw):
@@ -260,10 +297,17 @@ def _extract(raw, kind, post, target):
     else:
         if _html_restricted(raw):
             return [], "restricted"
-        urls = _nitter_media(raw, pid, handle) if kind == "nitter" else decoded_media_urls(raw)
+        want_img = target.get("kind") == "image"
+        if kind == "nitter":
+            urls = _nitter_media(raw, pid, handle, include_images=want_img)
+        elif kind == "mirror_html":
+            urls = _mirror_html_media(raw, pid, handle, include_images=want_img)
+        else:
+            urls = decoded_media_urls(raw, include_images=want_img)
     matched = []
+    want_img = target.get("kind") == "image"
     for raw_url in urls:
-        for url in decoded_media_urls(raw_url):
+        for url in decoded_media_urls(raw_url, include_images=want_img):
             if _related(target, safe_media(url)) and url not in matched:
                 matched.append(url)
     return matched, "found" if matched else "not_found"
@@ -305,7 +349,7 @@ class ArchivedSources:
         if post.get("content_reason") == "restricted":
             report["status"] = "restricted"
             return []
-        if target.get("kind") not in {"video", "hls"}:
+        if target.get("kind") not in {"video", "hls", "image"}:
             report["status"] = "unsupported"
             return []
         found, seen_captures = {}, set()
@@ -370,7 +414,7 @@ class ArchivedSources:
                 entry.update(status="failed", error=type(error).__name__)
             finally:
                 self.log(f"历史公开嵌入：帖子 {pid} · {plan['kind']} · {entry['status']}。")
-            if any(item["kind"] == "video" for item in found.values()):
+            if any(item["kind"] in ({"image"} if target.get("kind") == "image" else {"video"}) for item in found.values()):
                 break
         report["status"] = "found" if found else "failed" if any(x["status"] == "failed" for x in report["queries"]) else "not_found"
         return list(found.values())

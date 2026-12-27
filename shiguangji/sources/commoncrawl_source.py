@@ -438,3 +438,79 @@ class CommonCrawlSource:
         if first_error:
             raise first_error
         return None
+
+    def discover_account_pages(self, handle, *, max_indexes=3, max_pages=10, page_limit=4 * 1024 * 1024):
+        """Discover archived status URLs and fetch verified HTML/JSON pages for ``handle`` from Common Crawl."""
+        handle = str(handle or "").strip().lstrip("@").lower()
+        if not re.fullmatch(r"[a-z0-9_]{1,15}", handle):
+            return [], []
+        self.check()
+        indexes = self._indexes({"created_at": "", "captures": []})[:max(1, min(int(max_indexes), 6))]
+        patterns = (
+            f"twitter.com/{handle}/status/",
+            f"x.com/{handle}/status/",
+            f"fxtwitter.com/{handle}/status/",
+            f"nitter.net/{handle}/status/",
+        )
+        post_ids, page_rows, seen_warc = set(), [], set()
+        for index in indexes:
+            for pattern in patterns:
+                self.check()
+                try:
+                    _, rows = self._query(index, pattern, "prefix")
+                except Exception as error:
+                    if type(error).__name__ in {"Cancelled", "CancelledError"} or getattr(error, "batch_stop", False):
+                        raise
+                    continue
+                for row in rows:
+                    url = row.get("url", "")
+                    m = re.search(rf"/{re.escape(handle)}/status(?:es)?/([0-9]{{1,25}})(?:/|\?|$)", url, re.I)
+                    if not m:
+                        continue
+                    pid = m[1]
+                    post_ids.add(pid)
+                    filename = row.get("filename", "")
+                    if (isinstance(filename, str)
+                            and re.fullmatch(r"crawl-data/CC-MAIN-\d{4}-\d{2}/segments/[\w.-]+/warc/[\w.-]+\.warc\.gz", filename)
+                            and ".." not in filename):
+                        try:
+                            offset = _number(row.get("offset", ""), 2 ** 63 - 1)
+                            length = _number(row.get("length", ""), page_limit + 2 * HEADER_LIMIT)
+                        except CommonCrawlError:
+                            continue
+                        wkey = (filename, offset, length)
+                        if length and wkey not in seen_warc:
+                            seen_warc.add(wkey)
+                            page_rows.append((row, pid, filename, offset, length))
+        pages = []
+        for row, pid, filename, offset, length in page_rows[:max(0, int(max_pages))]:
+            self.check()
+            retrieved_url = "https://data.commoncrawl.org/" + filename
+            try:
+                raw, metadata = self._read(retrieved_url, length, {"Range": f"bytes={offset}-{offset + length - 1}", "Accept-Encoding": "identity"})
+                if len(raw) != length:
+                    continue
+                content = _inflate(raw, page_limit + 2 * HEADER_LIMIT) if raw.startswith(b"\x1f\x8b") else raw
+                first, warc, block = _headers(content)
+                if not re.fullmatch(r"WARC/1\.[01]", first) or warc.get("warc-type") != "response" or "warc-truncated" in warc:
+                    continue
+                wlen = _number(warc.get("content-length", ""), page_limit + 2 * HEADER_LIMIT)
+                if len(block) < wlen:
+                    continue
+                first_h, http_h, body = _headers(block[:wlen])
+                if not re.match(r"HTTP/\d(?:\.\d)? 200(?: |$)", first_h):
+                    continue
+                if http_h.get("transfer-encoding", "").lower() == "chunked":
+                    body = _unchunk(body, page_limit)
+                enc = http_h.get("content-encoding", "identity").lower()
+                if enc in {"gzip", "x-gzip", "deflate"}:
+                    body = _inflate(body, page_limit, "deflate" if enc == "deflate" else "gzip")
+                if len(body) > page_limit:
+                    continue
+                text = body.decode("utf-8", errors="replace")
+                pages.append({"url": row["url"], "timestamp": str(row.get("timestamp", "")), "post_id": pid, "body": text})
+            except Exception as error:
+                if type(error).__name__ in {"Cancelled", "CancelledError"} or getattr(error, "batch_stop", False):
+                    raise
+                continue
+        return sorted(post_ids), pages

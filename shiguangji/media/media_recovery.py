@@ -399,22 +399,23 @@ class RecoveryEngine:
         return result
 
     def archived_metadata(self, p, m):
-        if p.get('content_reason') == 'restricted' or m['kind'] not in {'video', 'hls'}:
+        if p.get('content_reason') == 'restricted' or not (m['kind'] in {'video', 'hls'} or (m['kind'] == 'image' and not is_cover(m))):
             return []
         if not self._wayback_allowed():
             m['recovery_error_kind'] = 'network'
             return []
         observed = [url for url, _ in self.player_entries.get(p['id'], [])]
-        context = media_context(p, m) + json.dumps(sorted(observed)) + ':metadata-v1'
+        context = media_context(p, m) + json.dumps(sorted(observed)) + ':metadata-v2'
         if self.source_cached(m, 'archived_metadata', context):
             return []
-        cache_key = (p['id'], tuple(sorted(observed)), video_identity(m) or m['key'])
+        want_kind = 'image' if m['kind'] == 'image' else 'video'
+        cache_key = (p['id'], tuple(sorted(observed)), want_kind, video_identity(m) or m['key'])
         if (cached := self.archived_meta_cache.get(cache_key)) is None:
             entries = self.archived_sources.discover(p, m, observed_urls=observed)
             cached = self.archived_meta_cache[cache_key] = (entries, list(self.archived_sources.last_report))
         entries, reports = cached
         candidates = [(e['url'], e.get('evidence_url', '')) for e in entries
-                      if (cand := media_item(e['url'])) and related(m, cand) and cand['kind'] == 'video']
+                      if (cand := media_item(e['url'])) and related(m, cand) and cand['kind'] == want_kind]
         errors = [str(r.get('error') or r.get('status')) for r in reports if r.get('status') in {'failed', 'unavailable', 'invalid_metadata'}]
         self.record(m, 'archived_metadata', 'found' if candidates else 'failed' if errors else 'not_found',
                     errors[-1] if errors else '', entry_points=reports, context=context)
@@ -591,29 +592,45 @@ class RecoveryEngine:
                 continue
             self.c.log(f"多源恢复 {number}/{total_posts} · #{p['id']}")
             unresolved, post_attempted = [], {}
-            for m in active:
-                self.http.check()
-                if self._reuse_sibling_video(p, m):
-                    self.checkpoint_media(p, m, True)
-                    continue
-                self.stats['checked'] += 1
-                m['recovery_error_kind'] = ''
-                finished = False
-                try:
-                    if m['kind'] == 'hls':
-                        if self.hls(p, m, post_attempted, allow_wayback=False):
-                            finished = True
-                        else:
-                            unresolved.append(m)
+            direct_batch = [m for m in active if m['kind'] == 'image' and not m.get('reference_only')]
+            if len(direct_batch) >= 2 and len(direct_batch) == len(active):
+                def _direct_img(item):
+                    self.http.check()
+                    item['recovery_error_kind'] = ''
+                    cands = [(u, p['url']) for u in image_variants(item)] + self.local_candidates.get(item['key'], [])
+                    ok = self.direct(p, item, cands, post_attempted)
+                    return item, ok
+                self.stats['checked'] += len(direct_batch)
+                with ThreadPoolExecutor(max_workers=min(4, len(direct_batch))) as pool:
+                    results = list(pool.map(_direct_img, direct_batch))
+                for item, ok in results:
+                    if not ok:
+                        unresolved.append(item)
+                    self.checkpoint_media(p, item, ok)
+            else:
+                for m in active:
+                    self.http.check()
+                    if self._reuse_sibling_video(p, m):
+                        self.checkpoint_media(p, m, True)
                         continue
-                    candidates = [(u, p['url']) for u in image_variants(m) if not m.get('reference_only') or ((it := media_item(u)) and related(m, it))]
-                    if m.get('recovered_video_url'):
-                        candidates.insert(0, (m['recovered_video_url'], m.get('source_evidence', '')))
-                    candidates += self.local_candidates.get(m['key'], [])
-                    if not self.direct(p, m, candidates, post_attempted):
-                        unresolved.append(m)
-                finally:
-                    self.checkpoint_media(p, m, finished)
+                    self.stats['checked'] += 1
+                    m['recovery_error_kind'] = ''
+                    finished = False
+                    try:
+                        if m['kind'] == 'hls':
+                            if self.hls(p, m, post_attempted, allow_wayback=False):
+                                finished = True
+                            else:
+                                unresolved.append(m)
+                            continue
+                        candidates = [(u, p['url']) for u in image_variants(m) if not m.get('reference_only') or ((it := media_item(u)) and related(m, it))]
+                        if m.get('recovered_video_url'):
+                            candidates.insert(0, (m['recovered_video_url'], m.get('source_evidence', '')))
+                        candidates += self.local_candidates.get(m['key'], [])
+                        if not self.direct(p, m, candidates, post_attempted):
+                            unresolved.append(m)
+                    finally:
+                        self.checkpoint_media(p, m, finished)
             if unresolved and p.get('content_reason') != 'restricted':
                 discovered, current_reports, still_deep = self.hls_candidates.get(p['id']), {}, []
                 for m in unresolved:
