@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from shiguangji.core.atomic_io import atomic_write_text
@@ -44,6 +45,7 @@ def _clean_item(handle, item, *, run_id='', added_at=''):
         'created_at': str(item.get('created_at') or ''),
         'text': str(item.get('text') or '')[:140],
         'bytes': int(item['bytes']) if isinstance(item.get('bytes'), int) and item['bytes'] > 0 else 0,
+        'sha256': str(item.get('sha256') or '').lower() if isinstance(item.get('sha256'), str) and len(item.get('sha256') or '') == 64 else '',
         'source': str(item.get('source') or 'wayback'),
         'reused': bool(item.get('reused')),
         'run_id': str(item.get('run_id') or run_id or ''),
@@ -103,6 +105,37 @@ def record_recent_new_files(base, handle, items, *, run_id='', added_at=''):
         return merged
 
 
+_FILE_HASH12_RE = re.compile(r'_([0-9a-f]{12})\.[a-z0-9]+$', re.I)
+
+
+def _dedupe_feed(entries):
+    video_assets = {e['asset_key'] for e in entries if e.get('kind') == 'video' and e.get('asset_key')}
+    seen_sha, seen_ak, seen_path, out = set(), set(), set(), []
+    for e in entries:
+        ak = e.get('asset_key') or ''
+        if e.get('is_cover') and ak and ak in video_assets:
+            continue
+        pkey = (e['handle'], e['path'])
+        if pkey in seen_path:
+            continue
+        sha = e.get('sha256') or ''
+        sz = int(e.get('bytes') or 0)
+        if sz > 0:
+            hash_key = sha if sha else (m[1].lower() if (m := _FILE_HASH12_RE.search(e['path'])) else '')
+            if hash_key:
+                skey = (hash_key[:12], sz)
+                if skey in seen_sha:
+                    continue
+                seen_sha.add(skey)
+        if ak:
+            if ak in seen_ak:
+                continue
+            seen_ak.add(ak)
+        seen_path.add(pkey)
+        out.append(e)
+    return out
+
+
 def _merged_existing(base, *, live_handle='', live_items=()):
     base = Path(base)
     live = [c for it in (live_items or ()) if (c := _clean_item(live_handle, it))] if live_handle else []
@@ -110,19 +143,15 @@ def _merged_existing(base, *, live_handle='', live_items=()):
     if not live and not stored:
         return []
     exists_cache = {}
-    merged, seen = [], set()
+    merged = []
     for entry in live + stored:
         handle = entry['handle']
         if handle not in exists_cache:
             exists_cache[handle] = (base / handle / 'manifest.json').is_file()
         if not exists_cache[handle]:
             continue
-        dedupe_key = (handle, entry['path'])
-        if dedupe_key in seen:
-            continue
-        seen.add(dedupe_key)
         merged.append(entry)
-    return merged
+    return _dedupe_feed(merged)
 
 
 def recent_new_files_count(base, *, live_handle='', live_items=()):
@@ -243,21 +272,27 @@ def read_recent_saved_media(base, *, limit=150):
                         poster = cover_by_key.get(akey, '') if media.get('kind') == 'video' and akey else ''
                         redundant_cover = bool(cov and akey and akey in saved_video_keys)
                         redundant_variant = bool(media.get('kind') == 'video' and akey and best_video_path.get(akey, (0, ''))[1] not in {'', mpath})
-                        path_meta[mpath] = (pid, sc, created, text, str(media.get('source') or 'wayback'), cov, akey, poster, redundant_cover or redundant_variant)
+                        sha_raw = media.get('sha256')
+                        sha = sha_raw.lower() if isinstance(sha_raw, str) and len(sha_raw) == 64 else ''
+                        path_meta[mpath] = (pid, sc, created, text, str(media.get('source') or 'wayback'), cov, akey, poster, redundant_cover or redundant_variant, sha)
         except (OSError, ValueError, TypeError):
             pass
         meta_by_handle[handle] = path_meta
-    items, counts, seen_videos = [], {}, set()
+    items, counts, seen_videos, seen_shas = [], {}, set(), set()
     for mtime_ns, handle, rel_path, is_vid, size in top:
-        pid, sc, created, text, source, cov, akey, poster, redundant = meta_by_handle.get(handle, {}).get(
-            rel_path, ('', '', '', '', 'wayback', False, '', '', False))
+        pid, sc, created, text, source, cov, akey, poster, redundant, sha = meta_by_handle.get(handle, {}).get(
+            rel_path, ('', '', '', '', 'wayback', False, '', '', False, ''))
         if redundant:
             continue
         if is_vid and akey:
-            vkey = (handle, akey)
-            if vkey in seen_videos:
+            if akey in seen_videos:
                 continue
-            seen_videos.add(vkey)
+            seen_videos.add(akey)
+        if sha and size > 0:
+            skey = (sha, size)
+            if skey in seen_shas:
+                continue
+            seen_shas.add(skey)
         saved_iso = datetime.fromtimestamp(mtime_ns / 1e9, timezone.utc).isoformat().replace('+00:00', 'Z')
         items.append({
             'handle': handle,
@@ -272,6 +307,7 @@ def read_recent_saved_media(base, *, limit=150):
             'saved_at': saved_iso,
             'text': text,
             'bytes': size,
+            'sha256': sha,
             'source': source,
             'reused': False,
         })

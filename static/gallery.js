@@ -14,8 +14,8 @@
   function remember() {
     if (data) try { localStorage.setItem('wayback-filters:' + data.username, JSON.stringify({shown, ...Object.fromEntries(filterIds.map(id => [id, $(id).value]))})); } catch {}
   }
-  function visualKey(p) {
-    return JSON.stringify([p.username, p.text, p.text_source, p.text_provenance, p.created_at, p.date_source, p.content_note, p.text_versions, p.captures,
+  function visualKey(p, mediaMode = 'all') {
+    return JSON.stringify([mediaMode, p.username, p.text, p.text_source, p.text_provenance, p.created_at, p.date_source, p.content_note, p.text_versions, p.captures,
       p.media.map(m => [m.kind, m.key, m.urls, isVideoCover(m), m.status, m.path, m.error, m.archive_url, m.sha256, m.bytes, m.source, m.source_url, m.source_evidence, m.evidence_url, m.source_captured_at, m.captured_at, m.source_scope, m.provenance, m.recovery_checks, m.cc_more, m.cc_remaining_indexes, m.cc_completed_indexes, m.cc_pending_indexes])]);
   }
   function link(text, href, className = '') {
@@ -84,7 +84,30 @@
     }
     return keys.size === 1 ? [...keys][0] : '';
   }
-  function savedGroups(media) {
+  function fileDigestKey(m) {
+    return (typeof m.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(m.sha256) && Number.isInteger(m.bytes) && m.bytes > 0)
+      ? m.sha256.toLowerCase() + ':' + m.bytes : '';
+  }
+  function imageStemKey(m) {
+    if (m.kind !== 'image' || isVideoCover(m)) return '';
+    const vals = [m.key, ...(Array.isArray(m.urls) ? m.urls : []), m.source_url, m.archive_url];
+    for (const raw of vals) {
+      if (typeof raw !== 'string') continue;
+      try {
+        let url = new URL(/^(?:pbs|p)\.twimg\.com\//i.test(raw) ? 'https://' + raw : raw);
+        if (url.hostname === 'web.archive.org') {
+          const replay = url.pathname.match(/^\/web\/(?:\d{1,14}|\*)[a-z_]*\/(https?:\/\/.+)$/i);
+          if (!replay) continue;
+          url = new URL(replay[1]);
+        }
+        if (url.hostname !== 'pbs.twimg.com' && url.hostname !== 'p.twimg.com') continue;
+        const cleaned = url.pathname.replace(/:(?:orig|large|medium|small|thumb)$/i, '').replace(/\.(?:jpe?g|png|webp|gif|avif)$/i, '');
+        if (/^\/media\/[A-Za-z0-9_-]+$/.test(cleaned)) return 'pbs.twimg.com' + cleaned;
+      } catch {}
+    }
+    return '';
+  }
+  function savedGroups(media, mediaMode = 'all') {
     const saved = media.filter(isSaved);
     const savedVideoKeys = new Set();
     const coverByKey = new Map();
@@ -94,16 +117,35 @@
       if (m.kind === 'video') savedVideoKeys.add(akey);
       else if (isVideoCover(m) && !coverByKey.has(akey)) coverByKey.set(akey, m);
     }
-    const groups = [], videos = new Map();
+    const groups = [], videos = new Map(), seenImages = new Map();
     for (const m of saved) {
       if (isVideoCover(m)) {
         const akey = mediaAssetKey(m);
         if (akey && savedVideoKeys.has(akey)) continue;
       }
+      if (mediaMode === 'video' && m.kind !== 'video') continue;
+      if (mediaMode === 'image' && m.kind !== 'image') continue;
       const info = videoInfo(m);
       if (!info) {
+        if (m.kind === 'image') {
+          const dkey = fileDigestKey(m), skey = imageStemKey(m);
+          const prevIdx = (dkey && seenImages.has('d:' + dkey)) ? seenImages.get('d:' + dkey)
+            : (skey && seenImages.has('s:' + skey)) ? seenImages.get('s:' + skey)
+            : (seenImages.has('p:' + m.path) ? seenImages.get('p:' + m.path) : -1);
+          if (prevIdx >= 0) {
+            if (Number(m.bytes || 0) > Number(groups[prevIdx][0].bytes || 0)) groups[prevIdx] = [m];
+            continue;
+          }
+          const idx = groups.length;
+          groups.push([m]);
+          seenImages.set('p:' + m.path, idx);
+          if (dkey) seenImages.set('d:' + dkey, idx);
+          if (skey) seenImages.set('s:' + skey, idx);
+          continue;
+        }
         const g = [m];
-        if (m.kind === 'video') { const akey = mediaAssetKey(m); if (akey && coverByKey.has(akey)) g.poster = coverByKey.get(akey); }
+        const akey = mediaAssetKey(m);
+        if (akey && coverByKey.has(akey)) g.poster = coverByKey.get(akey);
         groups.push(g);
         continue;
       }
@@ -119,6 +161,50 @@
     }
     for (const g of groups) if (g.length > 1) g.sort((a, b) => { const x = videoInfo(a), y = videoInfo(b); return y.width * y.height - x.width * x.height; });
     return groups;
+  }
+  function dedupeEntriesAcrossPosts(entries) {
+    // Pass 1: find every saved video assetKey across all posts so orphan covers never duplicate a saved video.
+    const savedVideoAssetKeys = new Set();
+    const coverByAssetKey = new Map();
+    for (const entry of entries) {
+      const m = entry.variants[0], akey = mediaAssetKey(m);
+      if (!akey) continue;
+      if (m.kind === 'video') savedVideoAssetKeys.add(akey);
+      else if (isVideoCover(m) && !coverByAssetKey.has(akey)) coverByAssetKey.set(akey, m);
+    }
+    const kept = [], indexByKey = new Map();
+    for (const entry of entries) {
+      const m = entry.variants[0], akey = mediaAssetKey(m);
+      if (isVideoCover(m) && akey && savedVideoAssetKeys.has(akey)) continue;
+      if (m.kind === 'video' && !entry.variants.poster && akey && coverByAssetKey.has(akey)) {
+        entry.variants.poster = coverByAssetKey.get(akey);
+      }
+      const dkey = fileDigestKey(m), skey = imageStemKey(m);
+      const keys = [];
+      if (dkey) keys.push('d:' + dkey);
+      if (akey) keys.push('a:' + akey);
+      if (skey) keys.push('s:' + skey);
+      keys.push('p:' + m.path);
+      let existingIdx = -1;
+      for (const k of keys) if (indexByKey.has(k)) { existingIdx = indexByKey.get(k); break; }
+      if (existingIdx >= 0) {
+        const cur = kept[existingIdx];
+        cur.dupCount = (cur.dupCount || 1) + 1;
+        // Prefer larger/higher-resolution file if same assetKey/imageStem had different bytes.
+        if (Number(m.bytes || 0) > Number(cur.variants[0].bytes || 0)) {
+          const poster = entry.variants.poster || cur.variants.poster;
+          cur.post = entry.post;
+          cur.variants = entry.variants;
+          if (poster && !cur.variants.poster) cur.variants.poster = poster;
+        }
+        for (const k of keys) indexByKey.set(k, existingIdx);
+        continue;
+      }
+      const idx = kept.length;
+      kept.push({...entry, dupCount: 1});
+      for (const k of keys) indexByKey.set(k, idx);
+    }
+    return kept;
   }
   function isRedundantCover(post, m) {
     if (!isVideoCover(m)) return false;
@@ -209,7 +295,7 @@
   }
   const openImage = key => { imageKey = key; updateImage(); if (imageKey && !$('lightbox').open) $('lightbox').showModal(); };
   const stepImage = delta => { const i = images.findIndex(x => x.key === imageKey), n = i + delta; if (i >= 0 && n >= 0 && n < images.length) { imageKey = images[n].key; updateImage(); } };
-  function card(p) {
+  function card(p, mediaMode = 'all') {
     const article = node('article', 'post'), head = node('div', 'post-header');
     head.append(node('span', 'post-author', '@' + p.username), node('time', 'post-date', p.created_at ? p.created_at.replace('T', ' ').replace(/\.\d+Z$|Z$/, '').slice(0, 19) : '发帖日期未知'));
     if (p.date_source === 'snowflake') head.append(node('span', 'tag', 'ID 推算'));
@@ -218,7 +304,11 @@
     article.append(node('p', hasText ? 'post-text' : 'post-text muted', hasText ? p.text : p.content_note || '未恢复正文，保留帖子与存档入口。'));
     if (p.text_source === 'public_metadata') article.append(node('p', 'hint', '正文来自当前公开帖子资料，非历史快照；来源：' + (p.text_provenance?.source || '公开来源')));
     if (p.text_versions?.length) article.append(detailsBox('versions', `其他正文版本（${p.text_versions.length}）`, ...p.text_versions.map(t => node('p', 'post-text', t))));
-    const saved = savedGroups(p.media);
+    const saved = savedGroups(p.media, mediaMode);
+    if (mediaMode === 'video') {
+      const hiddenPhotos = savedGroups(p.media, 'image').length;
+      if (hiddenPhotos > 0) article.append(node('p', 'hint', `当前仅显示视频（该帖另含 ${hiddenPhotos} 张图片，切换“全部内容”可查看）`));
+    }
     if (saved.length) {
       const grid = node('div', 'media-grid' + (saved.length === 1 ? ' single' : ''));
       for (const variants of saved) {
@@ -296,7 +386,7 @@
     render();
     remember();
   }
-  function wallTile(p, variants) {
+  function wallTile(p, variants, dupCount = 1) {
     const m = variants[0], tile = node('div', 'wall-tile'), media = node('div', 'wall-media'), src = localPath(m.path);
     if (m.kind === 'video') {
       const video = node('video'); video.controls = true; video.preload = 'metadata'; video.playsInline = true;
@@ -313,6 +403,11 @@
     const cap = node('div', 'wall-caption');
     const sizeLabel = Number(m.bytes) > 0 ? (m.bytes >= 1048576 ? ` · ${(m.bytes / 1048576).toFixed(1)} MB` : ` · ${Math.max(1, Math.round(m.bytes / 1024))} KB`) : '';
     cap.append(node('span', '', (p.created_at ? p.created_at.slice(0, 10) : '日期未知') + sizeLabel));
+    if (dupCount > 1) {
+      const dup = node('span', 'dup-badge', `×${dupCount}`);
+      dup.title = `已自动折叠：同一文件出现于 ${dupCount} 条帖子`;
+      cap.append(dup);
+    }
     const jump = node('button', 'text-button wall-jump', '#' + postLabel(p));
     jump.type = 'button';
     jump.addEventListener('click', () => setViewMode('timeline', postLabel(p)));
@@ -328,26 +423,31 @@
       (type === 'all' || (type === 'saved' && p.media.some(isSaved)) || (type === 'saved-video' && p.media.some(m => isSaved(m) && m.kind === 'video')) || (type === 'text' && !p.media.length) ||
       (type === 'missing' && p.media.some(m => !isSaved(m))) || (type === 'missing-text' && !(p.text || '').trim()) || (type === 'image' && p.media.some(m => m.kind === 'image')) || (type === 'video' && p.media.some(m => ['video', 'hls'].includes(m.kind)))))
       .sort((a, b) => { if (!a.created_at && b.created_at) return 1; if (a.created_at && !b.created_at) return -1; const d = (a.created_at || '').localeCompare(b.created_at || '') || (BigInt(a.id) > BigInt(b.id) ? 1 : BigInt(a.id) < BigInt(b.id) ? -1 : 0); return asc ? d : -d; });
-    images = posts.flatMap(p => p.media.filter(m => m.kind === 'image' && isSaved(m) && !isRedundantCover(p, m)).map(m => ({key: mediaKey(p, m), post: p, media: m})));
+    const mediaMode = (type === 'saved-video' || type === 'video') ? 'video' : (type === 'image' ? 'image' : 'all');
+    const lightboxRaw = mediaMode === 'video' ? [] : posts.flatMap(p => savedGroups(p.media, 'image').map(variants => ({post: p, variants})));
+    images = dedupeEntriesAcrossPosts(lightboxRaw).map(entry => ({key: mediaKey(entry.post, entry.variants[0]), post: entry.post, media: entry.variants[0]}));
     if ($('lightbox').open) updateImage(false);
     $('result-count').textContent = remote ? `${remoteTotal.toLocaleString()} 条帖子 · 已载入 ${posts.length.toLocaleString()} 条` : `${posts.length.toLocaleString()} 条帖子`;
     const container = $('timeline');
     container.className = viewMode === 'wall' ? 'media-wall' : '';
     if (viewMode === 'wall') {
-      const tiles = [];
+      const rawEntries = [];
       for (const p of posts.slice(0, shown)) {
-        for (const variants of savedGroups(p.media)) tiles.push(wallTile(p, variants));
+        for (const variants of savedGroups(p.media, mediaMode)) rawEntries.push({post: p, variants});
       }
+      const dedupedEntries = dedupeEntriesAcrossPosts(rawEntries);
+      const tiles = dedupedEntries.map(entry => wallTile(entry.post, entry.variants, entry.dupCount));
       if (!tiles.length) tiles.push(node('div', 'empty-results', posts.length ? '当前已加载的帖子没有可展示的已下载图片或视频；可点击下方加载更多或切换“仅已下载媒体”。' : '没有符合筛选条件的已下载媒体。'));
       container.replaceChildren(...tiles);
       $('load-more').hidden = remote ? posts.length >= remoteTotal : posts.length <= shown;
       return;
     }
+    const timelineMode = (type === 'saved-video' || type === 'video') ? 'video' : 'all';
     const desired = [], visible = new Set(); let current = '';
     for (const p of posts.slice(0, shown)) {
       const m = month(p); if (m !== current) { if (!headings.has(m)) headings.set(m, node('h2', 'month-heading', m === 'unknown' ? '日期未知' : m.replace('-', ' 年 ') + ' 月')); desired.push(headings.get(m)); current = m; }
-      const key = visualKey(p), cached = cards.get(p.id);
-      if (!cached || cached.key !== key) cards.set(p.id, {key, element: card(p)});
+      const key = visualKey(p, timelineMode), cached = cards.get(p.id);
+      if (!cached || cached.key !== key) cards.set(p.id, {key, element: card(p, timelineMode)});
       desired.push(cards.get(p.id).element); visible.add(p.id);
     }
     for (const id of cards.keys()) if (!visible.has(id)) cards.delete(id);

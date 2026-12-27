@@ -592,3 +592,43 @@ test('saved video folds its matching cover into video poster across timeline, me
   assert.equal(find(tiles[0],'video').poster,'media/c1.jpg');
   assert.deepEqual(data,original);
 });
+
+test('video filters hide non-video photos in timeline, media wall and lightbox, and media wall deduplicates across posts',()=>{
+  const g=createGallery(),data=manifest('alice',3);
+  const dupHash='b'.repeat(64);
+  // Post 0: mixed video + photo
+  data.posts[0].media=[
+    {kind:'video',status:'saved',path:'media/v1.mp4',bytes:5000,key:'video.twimg.com/amplify_video/901/vid/720x1280/v1.mp4'},
+    {kind:'image',status:'saved',path:'media/p1.jpg',bytes:1000,sha256:dupHash,key:'pbs.twimg.com/media/PhotoDupA.jpg'},
+  ];
+  // Post 1: exact same photo reposted under a new URL + a distinct photo
+  data.posts[1].media=[
+    {kind:'image',status:'saved',path:'media/p2.jpg',bytes:1000,sha256:dupHash,key:'pbs.twimg.com/media/PhotoDupB.jpg'},
+    {kind:'image',status:'saved',path:'media/p3.jpg',bytes:2000,key:'pbs.twimg.com/media/UniquePic.jpg'},
+  ];
+  // Post 2: same photo stem at larger size as Post 1's UniquePic
+  data.posts[2].media=[
+    {kind:'image',status:'saved',path:'media/p3_orig.jpg',bytes:8000,key:'pbs.twimg.com/media/UniquePic.jpg'},
+  ];
+  g.show(data);
+  // 1) In timeline with saved-video filter: ONLY video renders (0 <img> leaked from mixed post!)
+  g.get('type-filter').value='saved-video';g.get('type-filter').fire('change');
+  assert.equal(articles(g).length,1);
+  assert.equal(findAll(articles(g)[0],'video').length,1);
+  assert.equal(findAll(articles(g)[0],'img').length,0);
+  assert.match(articles(g)[0].textContent,/该帖另含 1 张图片/);
+  // 2) In media wall with saved-video filter: ONLY video tile (0 image tiles!)
+  g.get('view-wall').fire('click');
+  let tiles=g.get('timeline').children.filter(c=>c.className==='wall-tile');
+  assert.equal(tiles.length,1);
+  assert.equal(findAll(tiles[0],'video').length,1);
+  assert.equal(findAll(tiles[0],'img').length,0);
+  // 3) In media wall with image filter: ONLY deduplicated photos (0 videos, dupHash collapsed to 1 with ×2, UniquePic collapsed to largest 8000B with ×2!)
+  g.get('type-filter').value='image';g.get('type-filter').fire('change');
+  tiles=g.get('timeline').children.filter(c=>c.className==='wall-tile');
+  assert.equal(tiles.length,2);
+  assert.equal(tiles.filter(t=>find(t,'video')).length,0);
+  assert.match(tiles[0].textContent,/×2/);
+  assert.match(tiles[1].textContent,/×2/);
+  assert.equal(find(tiles[1],'img').src,'media/p3_orig.jpg');
+});

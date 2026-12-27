@@ -165,17 +165,29 @@
     for (const it of items) {
       const h = it.handle || defaultHandle;
       if (!it.asset_key) continue;
-      const key = h + '|' + it.asset_key;
-      if (it.kind === 'video') videoKeys.add(key);
-      else if (it.is_cover && !coverPoster.has(key)) coverPoster.set(key, it.path);
+      const ak = it.asset_key;
+      if (it.kind === 'video') videoKeys.add(ak);
+      else if (it.is_cover && !coverPoster.has(h + '|' + ak)) coverPoster.set(h + '|' + ak, it.path);
     }
-    const result = [];
+    const result = [], seenSha = new Set(), seenAk = new Set();
     for (const it of items) {
       const h = it.handle || defaultHandle;
-      const key = it.asset_key ? h + '|' + it.asset_key : '';
-      if (it.is_cover && key && videoKeys.has(key)) continue;
-      if (it.kind === 'video' && !it.poster_path && key && coverPoster.has(key)) {
-        result.push({...it, poster_path: coverPoster.get(key)});
+      const ak = it.asset_key || '';
+      if (it.is_cover && ak && videoKeys.has(ak)) continue;
+      if (ak) {
+        if (seenAk.has(ak)) continue;
+        seenAk.add(ak);
+      }
+      const sha = typeof it.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(it.sha256) ? it.sha256.toLowerCase() : '';
+      const fileHash = !sha && typeof it.path === 'string' ? (it.path.match(/_([0-9a-f]{12})\.[a-z0-9]+$/i)?.[1]?.toLowerCase() || '') : '';
+      const digest = sha ? sha.slice(0, 12) : fileHash;
+      if (digest && Number(it.bytes) > 0) {
+        const sk = digest + ':' + it.bytes;
+        if (seenSha.has(sk)) continue;
+        seenSha.add(sk);
+      }
+      if (it.kind === 'video' && !it.poster_path && ak && coverPoster.has(h + '|' + ak)) {
+        result.push({...it, poster_path: coverPoster.get(h + '|' + ak)});
       } else {
         result.push(it);
       }

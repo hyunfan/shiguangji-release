@@ -13,10 +13,12 @@ import zipfile
 from shiguangji.core.atomic_io import atomic_write_text
 from shiguangji.core.stored_text import file_stamp
 from shiguangji.media.media_inventory import is_cover, is_saved, media_asset_key
+from shiguangji.platforms.extractor import image_stem
 from shiguangji.platforms.platform_accounts import account_info, collection_key
 
 DISK_INDEX_NAME = '.media-hub-index.json'
-DISK_INDEX_SCHEMA = 1
+DISK_INDEX_SCHEMA = 2
+_VIDEO_EXTS = {'.mp4', '.webm', '.mov'}
 _CACHE_LOCK = threading.RLock()
 _COLLECTION_CACHE: dict[str, tuple[tuple[int, int], dict, list[dict]]] = {}
 _DISK_LOADED: set[str] = set()
@@ -167,7 +169,8 @@ def _parse_collection_media(folder: Path, stamp: tuple[int, int]) -> tuple[dict,
             mpath = m.get('path')
             if not _valid_media_path(mpath) or mpath in seen_paths:
                 continue
-            kind = 'video' if m.get('kind') == 'video' else 'image'
+            ext = Path(mpath).suffix.lower()
+            kind = 'video' if (m.get('kind') == 'video' and ext in _VIDEO_EXTS) else 'image'
             akey = media_asset_key(m)
             cov = is_cover(m)
             if cov and akey and akey in saved_video_keys:
@@ -178,6 +181,11 @@ def _parse_collection_media(folder: Path, stamp: tuple[int, int]) -> tuple[dict,
             sz = int(m.get('bytes') or 0) if isinstance(m.get('bytes'), int) and m.get('bytes') > 0 else 0
             raw_source = str(m.get('source') or 'wayback')
             poster = cover_by_key.get(akey, '') if kind == 'video' and akey else ''
+            stem = ''
+            if kind == 'image' and not cov:
+                cand_stem = image_stem(str(m.get('key') or ''))
+                if cand_stem.startswith(('pbs.twimg.com/media/', 'p.twimg.com/media/')):
+                    stem = cand_stem
             entry = {
                 'handle': handle,
                 'display_username': display_name,
@@ -185,6 +193,8 @@ def _parse_collection_media(folder: Path, stamp: tuple[int, int]) -> tuple[dict,
                 'path': mpath,
                 'kind': kind,
                 'is_cover': cov,
+                'asset_key': akey,
+                'image_stem': stem,
                 'poster_path': poster,
                 'bytes': sz,
                 'sha256': _valid_sha256(m.get('sha256')),
@@ -217,28 +227,87 @@ def _parse_collection_media(folder: Path, stamp: tuple[int, int]) -> tuple[dict,
     return summary, items
 
 
+def _merge_group(group: list[dict], *, prefer_largest: bool = False) -> dict:
+    if len(group) == 1:
+        it = group[0]
+        return {**it, 'duplicate_count': int(it.get('duplicate_count') or 1), 'duplicate_handles': list(it.get('duplicate_handles') or [])}
+    best = max(
+        group,
+        key=lambda it: (
+            1 if it['kind'] == 'video' else 0,
+            it['bytes'] if prefer_largest else 0,
+            1 if it['text'] else 0,
+            1 if it['poster_path'] else 0,
+            it['created_at'],
+            it['handle'],
+            it['path'],
+        ),
+    )
+    total_dups = sum(int(it.get('duplicate_count') or 1) for it in group)
+    handles = set()
+    for it in group:
+        if it['handle'] != best['handle']:
+            handles.add(it['handle'])
+        for oh in it.get('duplicate_handles') or ():
+            if oh != best['handle']:
+                handles.add(oh)
+    poster = best['poster_path']
+    if best['kind'] == 'video' and not poster:
+        for it in group:
+            if it['handle'] == best['handle'] and it.get('is_cover') and it.get('path'):
+                poster = it['path']
+                break
+    return {**best, 'poster_path': poster, 'duplicate_count': total_dups, 'duplicate_handles': sorted(handles)[:5]}
+
+
 def _dedupe_items(items: list[dict]) -> list[dict]:
-    """Collapse exact cross-account SHA-256 duplicates, preserving duplicate count & handles."""
-    groups: dict[tuple[str, int], list[dict]] = {}
-    passthrough: list[dict] = []
+    """3-stage exact identity deduplication: (sha256, bytes) -> video/cover asset_key -> photo image_stem."""
+    # Stage 1: Exact file content hash (sha256 + bytes).
+    sha_groups: dict[tuple[str, int], list[dict]] = {}
+    stage1: list[dict] = []
     for item in items:
         sha = item['sha256']
         if sha and item['bytes'] > 0:
-            groups.setdefault((sha, item['bytes']), []).append(item)
+            sha_groups.setdefault((sha, item['bytes']), []).append(item)
         else:
-            passthrough.append({**item, 'duplicate_count': 1, 'duplicate_handles': []})
+            stage1.append({**item, 'duplicate_count': 1, 'duplicate_handles': []})
+    for grp in sha_groups.values():
+        stage1.append(_merge_group(grp, prefer_largest=False))
 
-    result = list(passthrough)
-    for group in groups.values():
-        if len(group) == 1:
-            result.append({**group[0], 'duplicate_count': 1, 'duplicate_handles': []})
-            continue
-        best = max(
-            group,
-            key=lambda it: (1 if it['text'] else 0, 1 if it['poster_path'] else 0, it['created_at'], it['handle'], it['path']),
-        )
-        other_handles = sorted({it['handle'] for it in group if it['handle'] != best['handle']})[:5]
-        result.append({**best, 'duplicate_count': len(group), 'duplicate_handles': other_handles})
+    # Stage 2: Exact video/cover asset_key (folds cross-account orphan covers onto videos & keeps highest-bitrate video).
+    asset_groups: dict[str, list[dict]] = {}
+    stage2: list[dict] = []
+    for item in stage1:
+        akey = item.get('asset_key') or ''
+        if akey:
+            asset_groups.setdefault(akey, []).append(item)
+        else:
+            stage2.append(item)
+    for grp in asset_groups.values():
+        has_video = any(it['kind'] == 'video' for it in grp)
+        if has_video:
+            videos = [it for it in grp if it['kind'] == 'video']
+            merged = _merge_group(videos, prefer_largest=True)
+            if not merged['poster_path']:
+                for it in grp:
+                    if it['handle'] == merged['handle'] and it.get('is_cover') and it.get('path'):
+                        merged['poster_path'] = it['path']
+                        break
+            stage2.append(merged)
+        else:
+            stage2.append(_merge_group(grp, prefer_largest=True))
+
+    # Stage 3: Exact Twitter photo image_stem (keeps highest-resolution copy when same photo saved at different sizes).
+    stem_groups: dict[str, list[dict]] = {}
+    result: list[dict] = []
+    for item in stage2:
+        stem = item.get('image_stem') or ''
+        if stem and item['kind'] == 'image' and not item.get('is_cover'):
+            stem_groups.setdefault(stem, []).append(item)
+        else:
+            result.append(item)
+    for grp in stem_groups.values():
+        result.append(_merge_group(grp, prefer_largest=True))
     return result
 
 

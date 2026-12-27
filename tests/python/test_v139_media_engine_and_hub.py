@@ -324,6 +324,87 @@ class MediaHubTests(unittest.TestCase):
             finally:
                 zip_path.unlink(missing_ok=True)
 
+    def test_hub_3layer_dedupe_collapses_cross_account_cover_and_photo_sizes(self):
+        small_photo = b"\xff\xd8\xff\xe0" + b"s" * 500
+        orig_photo = b"\xff\xd8\xff\xe0" + b"o" * 2000
+        vid_bytes = b"\x00\x00\x00\x18ftypmp42" + b"v" * 3000
+        cover_bytes = b"\xff\xd8\xff\xe0" + b"c" * 300
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Account A has the saved video + small version of PhotoX
+            self._write_collection(
+                base,
+                "acct_a",
+                [{
+                    "id": "501",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "text": "acct a post",
+                    "media": [
+                        {
+                            "key": "video.twimg.com/ext_tw_video/999001/pu/vid/720x1280/v.mp4",
+                            "kind": "video",
+                            "status": "saved",
+                            "urls": ["https://video.twimg.com/ext_tw_video/999001/pu/vid/720x1280/v.mp4"],
+                            "path": "media/v.mp4",
+                            "bytes": len(vid_bytes),
+                            "sha256": hashlib.sha256(vid_bytes).hexdigest(),
+                            "source": "wayback",
+                        },
+                        {
+                            "key": "pbs.twimg.com/media/SamePhotoStem99.jpg",
+                            "kind": "image",
+                            "status": "saved",
+                            "urls": ["https://pbs.twimg.com/media/SamePhotoStem99.jpg"],
+                            "path": "media/small.jpg",
+                            "bytes": len(small_photo),
+                            "sha256": hashlib.sha256(small_photo).hexdigest(),
+                            "source": "wayback",
+                        },
+                    ],
+                }],
+                {"media/v.mp4": vid_bytes, "media/small.jpg": small_photo},
+            )
+            # Account B has ONLY the orphan cover of video 999001 + orig version of PhotoX
+            self._write_collection(
+                base,
+                "acct_b",
+                [{
+                    "id": "501",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "text": "acct b post",
+                    "media": [
+                        {
+                            "key": "pbs.twimg.com/ext_tw_video_thumb/999001/pu/img/cov.jpg",
+                            "kind": "image",
+                            "status": "saved",
+                            "urls": ["https://pbs.twimg.com/ext_tw_video_thumb/999001/pu/img/cov.jpg"],
+                            "path": "media/cov.jpg",
+                            "bytes": len(cover_bytes),
+                            "sha256": hashlib.sha256(cover_bytes).hexdigest(),
+                            "source": "wayback",
+                        },
+                        {
+                            "key": "pbs.twimg.com/media/SamePhotoStem99.jpg",
+                            "kind": "image",
+                            "status": "saved",
+                            "urls": ["https://pbs.twimg.com/media/SamePhotoStem99.jpg?name=orig"],
+                            "path": "media/orig.jpg",
+                            "bytes": len(orig_photo),
+                            "sha256": hashlib.sha256(orig_photo).hexdigest(),
+                            "source": "live_cdn",
+                        },
+                    ],
+                }],
+                {"media/cov.jpg": cover_bytes, "media/orig.jpg": orig_photo},
+            )
+            res = query_media_hub(base, {"dedupe": "1"})
+            # Must collapse to exactly 2 items: the video (orphan cover suppressed!) + the orig (largest) photo!
+            self.assertEqual(res["total"], 2)
+            kinds = {it["kind"]: it for it in res["items"]}
+            self.assertEqual(kinds["video"]["path"], "media/v.mp4")
+            self.assertEqual(kinds["image"]["path"], "media/orig.jpg")
+            self.assertEqual(kinds["image"]["duplicate_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

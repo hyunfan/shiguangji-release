@@ -168,21 +168,45 @@ def new_media_records(posts, saved_paths, *, reused_paths=(), limit=NEW_MEDIA_LI
         shortcode = str(post.get('shortcode') or '')
         created_at = str(post.get('created_at') or '')
         text = ' '.join(str(post.get('text') or '').split())[:140]
-        for media in post.get('media', []):
+        media_list = post.get('media', [])
+        saved_vid_keys = {k for m in media_list if m.get('kind') == 'video' and is_saved(m) and (k := media_asset_key(m))}
+        cover_by_key = {}
+        for m in media_list:
+            if m.get('kind') == 'image' and is_saved(m) and is_cover(m) and (k := media_asset_key(m)):
+                cover_by_key.setdefault(k, m['path'])
+        for media in media_list:
             path = media.get('path')
             if path not in seen or path in found or not is_saved(media):
                 continue
+            akey = media_asset_key(media)
+            cov = is_cover(media)
+            sha = media.get('sha256')
+            sha_clean = sha.lower() if isinstance(sha, str) and re.fullmatch(r'[a-fA-F0-9]{64}', sha) else ''
             found[path] = {
                 'path': path,
                 'kind': 'video' if media.get('kind') == 'video' else 'image',
-                'is_cover': is_cover(media),
-                'asset_key': media_asset_key(media),
+                'is_cover': cov,
+                'asset_key': akey,
+                'poster_path': cover_by_key.get(akey, '') if media.get('kind') == 'video' and akey else '',
                 'post_id': pid,
                 'shortcode': shortcode,
                 'created_at': created_at,
                 'text': text,
                 'bytes': int(media['bytes']) if isinstance(media.get('bytes'), int) and media['bytes'] > 0 else 0,
+                'sha256': sha_clean,
                 'source': str(media.get('source') or 'wayback'),
                 'reused': path in reused or bool(media.get('reused_variant')),
             }
-    return [found[path] for path in reversed(order) if path in found][:limit]
+    deduped, seen_sig = [], set()
+    for path in reversed(order):
+        rec = found.get(path)
+        if not rec:
+            continue
+        sig = ('sha', rec['sha256'], rec['bytes']) if (rec['sha256'] and rec['bytes'] > 0) else ('path', rec['path'])
+        if sig in seen_sig:
+            continue
+        seen_sig.add(sig)
+        deduped.append(rec)
+        if len(deduped) >= limit:
+            break
+    return deduped
