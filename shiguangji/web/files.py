@@ -5,7 +5,8 @@ import re
 STATIC_FILES = {"index.html", "app-core.js", "app-job.js", "app-collection.js", "app.js", "gallery.js", "history.js", "storage.js", "style.css"}
 COLLECTION_SUFFIXES = {".html", ".css", ".js", ".json", ".jsonl", ".csv", ".txt", ".jpg", ".png",
                        ".gif", ".webp", ".avif", ".mp4", ".webm"}
-CHUNK = 256 * 1024
+CHUNK = 1024 * 1024
+_HASHED_MEDIA_RE = re.compile(r"_[0-9a-f]{12}\.[a-z0-9]+$", re.I)
 
 
 class RangeNotSatisfiable(Exception):
@@ -37,22 +38,30 @@ def content_type(path, mime=None):
 def send_file(h, path, attachment="", mime=None):
     if not path.is_file():
         return h.json({"error": "文件尚未生成。"}, 404)
-    size = path.stat().st_size
+    st = path.stat()
+    size = st.st_size
+    etag = f'"{size:x}-{st.st_mtime_ns:x}"'
     try:
         begin, end, partial = parse_range(h.headers.get("Range", ""), size)
     except RangeNotSatisfiable:
         h.send_response(416)
+        h.headers_common()
         h.send_header("Content-Range", f"bytes */{size}")
+        h.send_header("Content-Length", "0")
         h.end_headers()
         return
     except ValueError as error:
         return h.json({"error": str(error)}, 416)
+    if not partial and not attachment and h.headers.get("If-None-Match") == etag:
+        return h.not_modified(etag)
     h.send_response(206 if partial else 200)
     h.headers_common()
     h.send_header("Content-Type", content_type(path, mime))
     h.send_header("Content-Length", str(max(0, end - begin + 1)))
     h.send_header("Accept-Ranges", "bytes")
-    h.send_header("Cache-Control", "no-cache")
+    h.send_header("ETag", etag)
+    cache_ctrl = "private, max-age=3600" if (not attachment and _HASHED_MEDIA_RE.search(path.name)) else "no-cache"
+    h.send_header("Cache-Control", cache_ctrl)
     if partial:
         h.send_header("Content-Range", f"bytes {begin}-{end}/{size}")
     if attachment:

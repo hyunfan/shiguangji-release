@@ -34,6 +34,30 @@ class Client(CancellableClient):
         self.log, self.delay, self.attempts, self.proxy = log, delay, attempts, proxy
         self.opener = build_http_opener(ArchiveRedirect(), proxy, "代理地址应为 http://127.0.0.1:端口 或 https://主机:端口。")
         self.last, self.requests, self.retry_policy = 0, 0, None
+        self._pace_lock = threading.RLock()
+        self._next_slot = 0.0
+        self._adaptive_delay = min(float(delay), 0.35) if delay > 0 else 0.0
+
+    def _reserve_slot(self):
+        if self.delay <= 0:
+            return 0.0
+        with self._pace_lock:
+            now_t = time.monotonic()
+            pace = min(max(0.25, self._adaptive_delay), max(float(self.delay), 2.5))
+            wait_for = max(0.0, self._next_slot - now_t)
+            self._next_slot = max(now_t, self._next_slot) + pace
+            self.last = now_t
+            return wait_for
+
+    def _note_result(self, ok):
+        if self.delay <= 0:
+            return
+        base = min(float(self.delay), 0.35)
+        with self._pace_lock:
+            if ok:
+                self._adaptive_delay = max(base, self._adaptive_delay * 0.90)
+            else:
+                self._adaptive_delay = min(2.5, max(float(self.delay), self._adaptive_delay * 1.8))
 
     def open(self, url):
         archive_only(url)
@@ -42,12 +66,14 @@ class Client(CancellableClient):
         headers = {"User-Agent": f"X-Wayback-Library/{VERSION} (personal archive reader)", "Accept-Encoding": "identity"}
         for attempt in range(self.attempts):
             self.check()
-            self.wait(self.delay - (time.monotonic() - self.last))
-            self.last = time.monotonic()
+            wait_for = self._reserve_slot()
+            if wait_for > 0:
+                self.wait(wait_for)
             try:
                 if self.budget:
                     self.budget.before_request()
-                self.requests += 1
+                with self._pace_lock:
+                    self.requests += 1
                 response = self.opener.open(Request(url, headers=headers), timeout=self.budget.timeout(35) if self.budget else 35)
                 archive_only(response.url)
                 try:
@@ -55,10 +81,13 @@ class Client(CancellableClient):
                 except ArchiveError:
                     response.close()
                     raise
+                self._note_result(True)
                 return self.wrap_tracked(response, url)
             except (HTTPError, URLError, TimeoutError, OSError, HTTPException) as e:
                 is_http = isinstance(e, HTTPError)
                 retry = not is_http or e.code in {429, 500, 502, 503, 504}
+                if retry:
+                    self._note_result(False)
                 if not retry or attempt + 1 == self.attempts:
                     if self.retry_policy:
                         self.retry_policy.failure(url, e.code if is_http else 0, self.retry_after_header(e))

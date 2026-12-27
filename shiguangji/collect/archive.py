@@ -164,7 +164,7 @@ class Collector:
         self.log(f"{stage}：{error}")
 
     def checkpoint(self, status):
-        if status == "running" and time.monotonic() - self.last_checkpoint < 4:
+        if status == "running" and time.monotonic() - self.last_checkpoint < 12:
             return
         self.last_checkpoint = time.monotonic()
         self.run_info['retry_policy'] = self.retry_policy.snapshot()
@@ -176,7 +176,7 @@ class Collector:
                              scope={'identity_pending': int(self.identity_pending()),
                                     'alias_search_pending': int(self.alias_search_pending),
                                     'local_alias_pending': int(self.local_alias_pending)})
-        posts = self.store.posts() if ('discovery' in self.run_info or self.budget.saved_paths) else None
+        posts = self.store.posts()
         if 'discovery' in self.run_info:
             info = self.run_info['discovery']
             info.update(posts_after=len(posts), text_after=sum(bool(p['text']) for p in posts),
@@ -192,7 +192,7 @@ class Collector:
         try:
             manifest = export_collection(self.store, status, self.errors,
                                          full=status != "running" and self.budget.code != 'storage_low' and not self.options.get('_defer_offline_export'),
-                                         run_info=self.run_info)
+                                         run_info=self.run_info, posts=posts)
         except OSError as error:
             if status != 'running' or not temporary_lock(error):
                 raise
@@ -401,6 +401,18 @@ class Collector:
             self.store.db.execute('DELETE FROM index_progress')
             self.store.db.commit()
 
+    def _ingest_snapshot(self, r, raw, raw_folder):
+        if corrupt_page(raw):
+            raise ArchiveError("快照未正确解码，等待重新读取。")
+        raw_name = raw_snapshot_name(r["timestamp"], r["original"])
+        raw_path = raw_folder / raw_name
+        require_space(raw_folder, len(raw.encode('utf-8')))
+        raw_files.write_text(raw_path, raw)
+        stat = raw_files.logical_stat(raw_path)
+        self.store.put_posts(self.parse_capture(raw, r["original"], r["timestamp"], raw_name, stat))
+        self.store.db.execute("INSERT OR REPLACE INTO raw_checks VALUES(?,?,?,?)", (raw_name, stat.st_size, stat.st_mtime_ns, PARSER_CACHE_VERSION))
+        self.store.db.execute("UPDATE captures SET status='done',error='' WHERE timestamp=? AND original=?", (r["timestamp"], r["original"]))
+
     def pages(self):
         rows = self.store.db.execute("SELECT * FROM captures WHERE status!='done' ORDER BY (status='failed'),timestamp,original").fetchall()
         total = self.store.db.execute('SELECT COUNT(*) FROM captures').fetchone()[0]
@@ -413,46 +425,106 @@ class Collector:
         if (limit := int(self.options.get("max_pages", 0))) and len(rows) > limit:
             rows = rows[:limit]
             self.issue("扫描范围", "", f"本轮最多读取 {limit} 份快照；其余可继续整理。")
-        for number, r in enumerate(rows, 1):
-            self.client.check()
-            if not r["error"] and r["digest"] != "-" and self.store.db.execute(
-                    "SELECT 1 FROM captures WHERE original=? AND digest=? AND status='done'", (r["original"], r["digest"])).fetchone():
-                self.store.db.execute("UPDATE captures SET status='done',error='' WHERE timestamp=? AND original=?", (r["timestamp"], r["original"]))
-                self.store.db.commit()
-                self.clear_resolved_errors()
-                parsed += 1
-                self.progress(completed=parsed, total=total, page_progress={'parsed': parsed, 'total': total, 'batch_checked': number})
-                continue
-            try:
-                self.progress(completed=parsed, total=total)
-                self.log(f"读取快照 {number}/{len(rows)} · {r['timestamp'][:8]}")
-                raw = self.client.text(replay(r["timestamp"], r["original"]))
-                if corrupt_page(raw):
-                    raise ArchiveError("快照未正确解码，等待重新读取。")
-                raw_name, raw_folder = raw_snapshot_name(r["timestamp"], r["original"]), self.folder / "raw"
-                raw_folder.mkdir(exist_ok=True)
-                raw_path = raw_folder / raw_name
-                require_space(raw_folder, len(raw.encode('utf-8')))
-                raw_files.write_text(raw_path, raw)
-                stat = raw_files.logical_stat(raw_path)
-                self.store.put_posts(self.parse_capture(raw, r["original"], r["timestamp"], raw_name, stat))
-                self.store.db.execute("INSERT OR REPLACE INTO raw_checks VALUES(?,?,?,?)", (raw_name, stat.st_size, stat.st_mtime_ns, PARSER_CACHE_VERSION))
-                self.store.db.execute("UPDATE captures SET status='done',error='' WHERE timestamp=? AND original=?", (r["timestamp"], r["original"]))
-                parsed += 1
-            except DeferredRequest as e:
-                if not self.retry_policy.host_allowed("web.archive.org"):
-                    self.log(f"Wayback 进入临时冷却，保留剩余 {len(rows) - number + 1} 份快照待后续读取：{e}")
-                    break
-                continue
-            except (ArchiveError, ValueError, RecursionError) as e:
-                self.issue("快照读取失败", r["original"], e)
-                self.store.db.execute("UPDATE captures SET status='failed',error=? WHERE timestamp=? AND original=?", (str(e), r["timestamp"], r["original"]))
+        raw_folder = self.folder / "raw"
+        raw_folder.mkdir(exist_ok=True)
+        can_parallel = (isinstance(self.client, Client) or getattr(self.client, '_parallel_safe', False)) and len(rows) >= 2
+        number = 0
+        try:
+            if can_parallel:
+                idx = 0
+                while idx < len(rows):
+                    chunk = rows[idx:idx + 6]
+                    idx += len(chunk)
+                    to_fetch = []
+                    for r in chunk:
+                        self.client.check()
+                        number += 1
+                        if not r["error"] and r["digest"] != "-" and self.store.db.execute(
+                                "SELECT 1 FROM captures WHERE original=? AND digest=? AND status='done'", (r["original"], r["digest"])).fetchone():
+                            self.store.db.execute("UPDATE captures SET status='done',error='' WHERE timestamp=? AND original=?", (r["timestamp"], r["original"]))
+                            parsed += 1
+                            self.progress(completed=parsed, total=total, page_progress={'parsed': parsed, 'total': total, 'batch_checked': number})
+                        else:
+                            to_fetch.append((number, r))
+                    if not to_fetch:
+                        self.store.db.commit()
+                        continue
+                    self.progress(completed=parsed, total=total)
+                    self.log(f"并发读取快照 {to_fetch[0][0]}–{to_fetch[-1][0]}/{len(rows)} · {to_fetch[0][1]['timestamp'][:8]}")
+                    def _fetch_one(pair):
+                        num, row = pair
+                        if self.stop.is_set() or not self.retry_policy.host_allowed("web.archive.org"):
+                            return num, row, None, DeferredRequest(time.time() + 60)
+                        try:
+                            return num, row, self.client.text(replay(row["timestamp"], row["original"])), None
+                        except Exception as err:
+                            return num, row, None, err
+                    with ThreadPoolExecutor(max_workers=min(3, len(to_fetch))) as pool:
+                        fetched = list(pool.map(_fetch_one, to_fetch))
+                    cooled_down = False
+                    for num, r, raw, err in fetched:
+                        if err is not None:
+                            if type(err).__name__ in {"Cancelled", "CancelledError"} or getattr(err, "batch_stop", False):
+                                self.store.db.commit()
+                                raise err
+                            if isinstance(err, DeferredRequest):
+                                if not self.retry_policy.host_allowed("web.archive.org"):
+                                    cooled_down = True
+                                    break
+                                continue
+                            if isinstance(err, (ArchiveError, ValueError, RecursionError)):
+                                self.issue("快照读取失败", r["original"], err)
+                                self.store.db.execute("UPDATE captures SET status='failed',error=? WHERE timestamp=? AND original=?", (str(err), r["timestamp"], r["original"]))
+                            else:
+                                self.store.db.commit()
+                                raise err
+                        else:
+                            try:
+                                self._ingest_snapshot(r, raw, raw_folder)
+                                parsed += 1
+                            except (ArchiveError, ValueError, RecursionError) as e:
+                                self.issue("快照读取失败", r["original"], e)
+                                self.store.db.execute("UPDATE captures SET status='failed',error=? WHERE timestamp=? AND original=?", (str(e), r["timestamp"], r["original"]))
+                        self.progress(completed=parsed, total=total, page_progress={'parsed': parsed, 'total': total, 'batch_checked': num})
+                        self.processed += 1
+                    self.store.db.commit()
+                    self.clear_resolved_errors()
+                    self.checkpoint("running")
+                    if cooled_down:
+                        self.log(f"Wayback 进入临时冷却，保留剩余 {len(rows) - idx} 份快照待后续读取。")
+                        break
+            else:
+                for number, r in enumerate(rows, 1):
+                    self.client.check()
+                    if not r["error"] and r["digest"] != "-" and self.store.db.execute(
+                            "SELECT 1 FROM captures WHERE original=? AND digest=? AND status='done'", (r["original"], r["digest"])).fetchone():
+                        self.store.db.execute("UPDATE captures SET status='done',error='' WHERE timestamp=? AND original=?", (r["timestamp"], r["original"]))
+                        parsed += 1
+                        self.progress(completed=parsed, total=total, page_progress={'parsed': parsed, 'total': total, 'batch_checked': number})
+                        continue
+                    try:
+                        self.progress(completed=parsed, total=total)
+                        self.log(f"读取快照 {number}/{len(rows)} · {r['timestamp'][:8]}")
+                        raw = self.client.text(replay(r["timestamp"], r["original"]))
+                        self._ingest_snapshot(r, raw, raw_folder)
+                        parsed += 1
+                    except DeferredRequest as e:
+                        if not self.retry_policy.host_allowed("web.archive.org"):
+                            self.log(f"Wayback 进入临时冷却，保留剩余 {len(rows) - number + 1} 份快照待后续读取：{e}")
+                            break
+                        continue
+                    except (ArchiveError, ValueError, RecursionError) as e:
+                        self.issue("快照读取失败", r["original"], e)
+                        self.store.db.execute("UPDATE captures SET status='failed',error=? WHERE timestamp=? AND original=?", (str(e), r["timestamp"], r["original"]))
+                    self.progress(completed=parsed, total=total, page_progress={'parsed': parsed, 'total': total, 'batch_checked': number})
+                    self.processed += 1
+                    if self.processed % 10 == 0:
+                        self.store.db.commit()
+                        self.clear_resolved_errors()
+                        self.checkpoint("running")
+        finally:
             self.store.db.commit()
-            self.progress(completed=parsed, total=total, page_progress={'parsed': parsed, 'total': total, 'batch_checked': number})
             self.clear_resolved_errors()
-            self.processed += 1
-            if self.processed % 10 == 0:
-                self.checkpoint("running")
 
     def linked_pages(self):
         known = {post_id(r[0]) for r in self.store.db.execute("SELECT original FROM captures")}

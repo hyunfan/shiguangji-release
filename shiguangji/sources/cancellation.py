@@ -64,7 +64,7 @@ class _PooledResponse:
 
 
 class KeepAliveHTTPSHandler(HTTPSHandler):
-    def __init__(self, *, max_per_host=4, idle_ttl=30.0):
+    def __init__(self, *, max_per_host=8, idle_ttl=45.0):
         super().__init__(context=ssl.create_default_context())
         self._lock, self._idle, self._max, self._ttl = threading.Lock(), defaultdict(list), max_per_host, idle_ttl
 
@@ -78,6 +78,11 @@ class KeepAliveHTTPSHandler(HTTPSHandler):
                     conn.timeout = timeout
                     return conn, True
                 _close_quiet(conn)
+        if len(key) == 4:
+            proxy_host, proxy_port, target_host, target_port = key
+            conn = http.client.HTTPSConnection(proxy_host, proxy_port, timeout=timeout, context=self._context)
+            conn.set_tunnel(target_host, target_port)
+            return conn, False
         return http.client.HTTPSConnection(key[0], key[1], timeout=timeout, context=self._context), False
 
     def _put(self, key, conn):
@@ -87,20 +92,54 @@ class KeepAliveHTTPSHandler(HTTPSHandler):
                 return
         _close_quiet(conn)
 
-    def https_open(self, req):
+    def close(self):
+        with self._lock:
+            for bucket in self._idle.values():
+                for conn, _ in bucket:
+                    _close_quiet(conn)
+            self._idle.clear()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _split_host_port(host, default_port):
+        if ':' in host and not host.endswith(']'):
+            hostname, _, port_str = host.rpartition(':')
+            if port_str.isdigit():
+                return hostname.strip('[]'), int(port_str)
+        return host.strip('[]'), default_port
+
+    def _pool_key_and_selector(self, req):
+        tunnel_host = getattr(req, '_tunnel_host', None)
+        if tunnel_host:
+            raw_proxy = req.host or ''
+            if '@' in raw_proxy or not raw_proxy:
+                return None, ''
+            proxy_host, proxy_port = self._split_host_port(raw_proxy, 80)
+            target_host, target_port = self._split_host_port(tunnel_host, 443)
+            return (proxy_host, proxy_port, target_host, target_port), req.selector
         if req.has_proxy():
-            return super().https_open(req)
+            return None, ''
         host = req.host
         if not host:
             raise URLError('no host given')
-        hostname, _, port_str = host.rpartition(':') if ':' in host and not host.endswith(']') else (host, '', '')
-        key = (hostname, int(port_str) if port_str.isdigit() else 443)
+        hostname, port = self._split_host_port(host, 443)
+        return (hostname, port), req.selector
+
+    def https_open(self, req):
+        key, selector = self._pool_key_and_selector(req)
+        if key is None:
+            return super().https_open(req)
         headers = {**dict(req.header_items()), 'Connection': 'keep-alive'}
         timeout = getattr(req, 'timeout', None)
         for attempt in range(2):
             conn, reused = self._get(key, timeout)
             try:
-                conn.request(req.get_method(), req.selector, body=req.data, headers=headers)
+                conn.request(req.get_method(), selector, body=req.data, headers=headers)
                 resp = conn.getresponse()
                 info = addinfourl(_PooledResponse(resp, self, key, conn), resp.headers, req.full_url, resp.status)
                 info.msg = resp.reason
@@ -116,7 +155,10 @@ def build_http_opener(redirect_handler, proxy='', proxy_error='代理地址应�
     if proxy:
         if not re.fullmatch(r'https?://[^\s/]+(?::\d+)?/?', proxy):
             raise ValueError(proxy_error)
-        return build_opener(redirect_handler, ProxyHandler({'http': proxy, 'https': proxy}))
+        handlers = [redirect_handler, ProxyHandler({'http': proxy, 'https': proxy})]
+        if proxy.lower().startswith('http://'):
+            handlers.append(KeepAliveHTTPSHandler())
+        return build_opener(*handlers)
     return build_opener(redirect_handler, KeepAliveHTTPSHandler())
 
 

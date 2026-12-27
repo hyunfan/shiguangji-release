@@ -1,19 +1,26 @@
-"""Library-wide media aggregation, cross-account deduplication, search, and ZIP export."""
+"""Library-wide media aggregation, persistent disk index, SHA-256 deduplication, and ZIP export."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import zipfile
 
+from shiguangji.core.atomic_io import atomic_write_text
 from shiguangji.core.stored_text import file_stamp
 from shiguangji.media.media_inventory import is_cover, is_saved, media_asset_key
 from shiguangji.platforms.platform_accounts import account_info, collection_key
 
+DISK_INDEX_NAME = '.media-hub-index.json'
+DISK_INDEX_SCHEMA = 1
 _CACHE_LOCK = threading.RLock()
 _COLLECTION_CACHE: dict[str, tuple[tuple[int, int], dict, list[dict]]] = {}
+_DISK_LOADED: set[str] = set()
+_SNAPSHOT_CACHE: dict[str, dict] = {}
 _VALID_KINDS = {'all', 'image', 'video'}
 _VALID_SOURCES = {'all', 'wayback', 'live_cdn', 'common_crawl', 'hls', 'other'}
 _VALID_SORTS = {'newest_post', 'oldest_post', 'largest', 'account'}
@@ -44,15 +51,73 @@ def _valid_sha256(value) -> str:
     return ''
 
 
-def _extract_collection_media(folder: Path) -> tuple[dict, list[dict]]:
-    manifest_path = folder / 'manifest.json'
-    key = str(manifest_path)
-    stamp = file_stamp(manifest_path)
-    with _CACHE_LOCK:
-        cached = _COLLECTION_CACHE.get(key)
-        if cached is not None and cached[0] == stamp:
-            return cached[1], cached[2]
+def _attach_blob(item: dict) -> dict:
+    if '_blob' not in item:
+        display_name = item.get('display_username') or item.get('handle') or ''
+        item['_blob'] = f"@{display_name} {display_name} {item.get('handle', '')} {item.get('post_id', '')} {item.get('shortcode', '')} {item.get('text', '')}".lower()
+    return item
 
+
+def _strip_blob(item: dict) -> dict:
+    return {k: v for k, v in item.items() if k != '_blob'}
+
+
+def _load_disk_index_once(base: Path):
+    base_key = str(base)
+    with _CACHE_LOCK:
+        if base_key in _DISK_LOADED:
+            return
+        _DISK_LOADED.add(base_key)
+    index_path = base / DISK_INDEX_NAME
+    try:
+        raw = json.loads(index_path.read_text(encoding='utf-8'))
+        if not isinstance(raw, dict) or raw.get('schema') != DISK_INDEX_SCHEMA:
+            return
+        collections = raw.get('collections')
+        if not isinstance(collections, dict):
+            return
+    except (OSError, ValueError, TypeError):
+        return
+    loaded = {}
+    for folder_name, entry in collections.items():
+        if not isinstance(folder_name, str) or not isinstance(entry, dict):
+            continue
+        stamp_raw = entry.get('stamp')
+        summary = entry.get('summary')
+        items = entry.get('items')
+        if (isinstance(stamp_raw, list) and len(stamp_raw) == 2
+                and isinstance(stamp_raw[0], int) and isinstance(stamp_raw[1], int)
+                and isinstance(summary, dict) and isinstance(items, list)):
+            manifest_key = str(base / folder_name / 'manifest.json')
+            loaded[manifest_key] = ((stamp_raw[0], stamp_raw[1]), summary, [_attach_blob(dict(it)) for it in items if isinstance(it, dict)])
+    if loaded:
+        with _CACHE_LOCK:
+            for k, v in loaded.items():
+                _COLLECTION_CACHE.setdefault(k, v)
+
+
+def _save_disk_index(base: Path, active_folders: list[tuple[str, str]]):
+    collections = {}
+    with _CACHE_LOCK:
+        for folder_name, manifest_key in active_folders:
+            cached = _COLLECTION_CACHE.get(manifest_key)
+            if cached is None:
+                continue
+            stamp, summary, items = cached
+            collections[folder_name] = {
+                'stamp': [stamp[0], stamp[1]],
+                'summary': summary,
+                'items': [_strip_blob(it) for it in items],
+            }
+    try:
+        payload = json.dumps({'schema': DISK_INDEX_SCHEMA, 'collections': collections}, ensure_ascii=False, separators=(',', ':'))
+        atomic_write_text(base / DISK_INDEX_NAME, payload, sync=False)
+    except OSError:
+        pass
+
+
+def _parse_collection_media(folder: Path, stamp: tuple[int, int]) -> tuple[dict, list[dict]]:
+    manifest_path = folder / 'manifest.json'
     doc = json.loads(manifest_path.read_text(encoding='utf-8'))
     try:
         handle = collection_key(folder.name)
@@ -105,7 +170,6 @@ def _extract_collection_media(folder: Path) -> tuple[dict, list[dict]]:
             kind = 'video' if m.get('kind') == 'video' else 'image'
             akey = media_asset_key(m)
             cov = is_cover(m)
-            # Fold paired video covers into poster_path and keep only highest-bitrate variant.
             if cov and akey and akey in saved_video_keys:
                 continue
             if kind == 'video' and akey and best_video_path.get(akey, (0, ''))[1] not in {'', mpath}:
@@ -150,41 +214,7 @@ def _extract_collection_media(folder: Path) -> tuple[dict, list[dict]]:
         'bytes': total_bytes,
         'missing': max(0, missing),
     }
-    with _CACHE_LOCK:
-        _COLLECTION_CACHE[key] = (stamp, summary, items)
-        while len(_COLLECTION_CACHE) > 512:
-            _COLLECTION_CACHE.pop(next(iter(_COLLECTION_CACHE)))
     return summary, items
-
-
-def _scan_library(base: Path) -> tuple[list[dict], list[dict]]:
-    accounts: list[dict] = []
-    all_items: list[dict] = []
-    active_keys: set[str] = set()
-    try:
-        with os.scandir(base) as entries:
-            folders = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False) and not e.name.startswith('.')]
-    except OSError:
-        return [], []
-    for folder in folders:
-        manifest_path = folder / 'manifest.json'
-        if not manifest_path.is_file():
-            continue
-        active_keys.add(str(manifest_path))
-        try:
-            acct, items = _extract_collection_media(folder)
-        except (OSError, ValueError, TypeError, KeyError):
-            continue
-        accounts.append(acct)
-        all_items.extend(items)
-    # Prune deleted collections from the cache.
-    prefix = str(base)
-    with _CACHE_LOCK:
-        stale = [k for k in _COLLECTION_CACHE if k.startswith(prefix) and k not in active_keys]
-        for k in stale:
-            _COLLECTION_CACHE.pop(k, None)
-    accounts.sort(key=lambda a: (a['media'], a['bytes'], a['handle'].lower()), reverse=True)
-    return accounts, all_items
 
 
 def _dedupe_items(items: list[dict]) -> list[dict]:
@@ -203,7 +233,6 @@ def _dedupe_items(items: list[dict]) -> list[dict]:
         if len(group) == 1:
             result.append({**group[0], 'duplicate_count': 1, 'duplicate_handles': []})
             continue
-        # Prefer entries with descriptive text, poster, and newest timestamp.
         best = max(
             group,
             key=lambda it: (1 if it['text'] else 0, 1 if it['poster_path'] else 0, it['created_at'], it['handle'], it['path']),
@@ -213,7 +242,159 @@ def _dedupe_items(items: list[dict]) -> list[dict]:
     return result
 
 
-def _filter_and_sort(all_items: list[dict], params: dict) -> list[dict]:
+_FAST_TTL_SECONDS = 2.0
+
+
+def invalidate_media_hub(base=None) -> None:
+    """Drop in-memory assembled snapshot so the next query immediately re-checks changed manifests."""
+    with _CACHE_LOCK:
+        if base is None:
+            _SNAPSHOT_CACHE.clear()
+        else:
+            _SNAPSHOT_CACHE.pop(str(Path(base)), None)
+
+
+def _get_library_snapshot(base: Path) -> dict:
+    """Return cached assembled library snapshot (accounts, items, global summary, pre-deduped default order)."""
+    _load_disk_index_once(base)
+    base_key = str(base)
+    now_mono = time.monotonic()
+    with _CACHE_LOCK:
+        snap = _SNAPSHOT_CACHE.get(base_key)
+        if snap is not None and (now_mono - snap.get('checked_at', 0.0)) < _FAST_TTL_SECONDS:
+            return snap
+    active_entries: list[tuple[str, Path, str, tuple[int, int]]] = []
+    try:
+        with os.scandir(base) as entries:
+            for e in entries:
+                if not e.is_dir(follow_symlinks=False) or e.name.startswith('.'):
+                    continue
+                folder = Path(e.path)
+                manifest_path = folder / 'manifest.json'
+                try:
+                    st = manifest_path.stat()
+                except OSError:
+                    continue
+                active_entries.append((e.name, folder, str(manifest_path), (st.st_size, st.st_mtime_ns)))
+    except OSError:
+        return {
+            'fingerprint': (),
+            'accounts': [],
+            'all_items': [],
+            'default_deduped_newest': [],
+            'summary': {
+                'collections': 0, 'total_media': 0, 'unique_media': 0, 'duplicate_items': 0,
+                'images': 0, 'videos': 0, 'total_bytes': 0, 'missing_total': 0,
+                'sources': {'wayback': 0, 'live_cdn': 0, 'common_crawl': 0, 'hls': 0, 'other': 0},
+            },
+        }
+
+    active_entries.sort(key=lambda row: row[0])
+    fingerprint = tuple((name, stamp) for name, _, _, stamp in active_entries)
+    with _CACHE_LOCK:
+        snap = _SNAPSHOT_CACHE.get(base_key)
+        if snap is not None and snap['fingerprint'] == fingerprint:
+            snap['checked_at'] = now_mono
+            return snap
+
+    dirty: list[tuple[str, Path, str, tuple[int, int]]] = []
+    active_keys = set()
+    with _CACHE_LOCK:
+        for row in active_entries:
+            _, _, mkey, stamp = row
+            active_keys.add(mkey)
+            cached = _COLLECTION_CACHE.get(mkey)
+            if cached is None or cached[0] != stamp:
+                dirty.append(row)
+
+    disk_dirty = bool(dirty)
+    if dirty:
+        def _load_one(row):
+            _, folder, mkey, stamp = row
+            try:
+                summary, items = _parse_collection_media(folder, stamp)
+                return mkey, (stamp, summary, items)
+            except (OSError, ValueError, TypeError, KeyError):
+                return mkey, None
+
+        if len(dirty) >= 4:
+            with ThreadPoolExecutor(max_workers=min(8, len(dirty))) as pool:
+                parsed = list(pool.map(_load_one, dirty))
+        else:
+            parsed = [_load_one(r) for r in dirty]
+        with _CACHE_LOCK:
+            for mkey, value in parsed:
+                if value is not None:
+                    _COLLECTION_CACHE[mkey] = value
+            while len(_COLLECTION_CACHE) > 1024:
+                _COLLECTION_CACHE.pop(next(iter(_COLLECTION_CACHE)))
+
+    accounts: list[dict] = []
+    all_items: list[dict] = []
+    prefix = str(base)
+    with _CACHE_LOCK:
+        stale = [k for k in _COLLECTION_CACHE if k.startswith(prefix) and k not in active_keys]
+        if stale:
+            disk_dirty = True
+            for k in stale:
+                _COLLECTION_CACHE.pop(k, None)
+        for _, _, mkey, _ in active_entries:
+            cached = _COLLECTION_CACHE.get(mkey)
+            if cached is not None:
+                accounts.append(cached[1])
+                all_items.extend(cached[2])
+
+    if disk_dirty or not (base / DISK_INDEX_NAME).is_file():
+        _save_disk_index(base, [(name, mkey) for name, _, mkey, _ in active_entries])
+
+    accounts.sort(key=lambda a: (a['media'], a['bytes'], a['handle'].lower()), reverse=True)
+    source_counts = {'wayback': 0, 'live_cdn': 0, 'common_crawl': 0, 'hls': 0, 'other': 0}
+    total_images = total_videos = total_bytes = 0
+    for it in all_items:
+        source_counts[it['source_group']] = source_counts.get(it['source_group'], 0) + 1
+        total_bytes += it['bytes']
+        if it['kind'] == 'video':
+            total_videos += 1
+        else:
+            total_images += 1
+    default_deduped = _dedupe_items(all_items)
+    default_deduped.sort(key=lambda it: (it['created_at'], it['post_id'], it['handle'].lower(), it['path']), reverse=True)
+    unique_total = len(default_deduped)
+    missing_total = sum(a['missing'] for a in accounts)
+    snap = {
+        'fingerprint': fingerprint,
+        'checked_at': now_mono,
+        'accounts': accounts,
+        'all_items': all_items,
+        'default_deduped_newest': default_deduped,
+        'summary': {
+            'collections': len(accounts),
+            'total_media': len(all_items),
+            'unique_media': unique_total,
+            'duplicate_items': max(0, len(all_items) - unique_total),
+            'images': total_images,
+            'videos': total_videos,
+            'total_bytes': total_bytes,
+            'missing_total': missing_total,
+            'sources': source_counts,
+        },
+    }
+    with _CACHE_LOCK:
+        _SNAPSHOT_CACHE[base_key] = snap
+        while len(_SNAPSHOT_CACHE) > 8:
+            _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
+    return snap
+
+
+def warm_media_hub(base) -> None:
+    """Pre-warm the Media Hub index in background so first UI open is instantaneous."""
+    try:
+        _get_library_snapshot(Path(base))
+    except Exception:
+        pass
+
+
+def _filter_and_sort(snap: dict, params: dict) -> list[dict]:
     q = str(params.get('q') or '').strip().lower()
     tokens = [t for t in q.split() if t]
     kind = str(params.get('kind') or 'all').strip().lower()
@@ -230,22 +411,28 @@ def _filter_and_sort(all_items: list[dict], params: dict) -> list[dict]:
     if sort_by not in _VALID_SORTS:
         sort_by = 'newest_post'
 
-    filtered = []
-    for item in all_items:
-        if kind != 'all' and item['kind'] != kind:
-            continue
-        if account_low not in {'', 'all'} and item['handle'].lower() != account_low:
-            continue
-        if source != 'all' and item['source_group'] != source:
-            continue
-        if tokens and not all(tok in item['_blob'] for tok in tokens):
-            continue
-        filtered.append(item)
-
-    if dedupe:
-        filtered = _dedupe_items(filtered)
+    # O(1) fast path for default view & pagination (no filters, dedupe on, newest_post).
+    if not tokens and kind == 'all' and account_low in {'', 'all'} and source == 'all' and dedupe:
+        base_list = snap['default_deduped_newest']
+        if sort_by == 'newest_post':
+            return base_list
+        filtered = list(base_list)
     else:
-        filtered = [{**it, 'duplicate_count': 1, 'duplicate_handles': []} for it in filtered]
+        filtered = []
+        for item in snap['all_items']:
+            if kind != 'all' and item['kind'] != kind:
+                continue
+            if account_low not in {'', 'all'} and item['handle'].lower() != account_low:
+                continue
+            if source != 'all' and item['source_group'] != source:
+                continue
+            if tokens and not all(tok in item['_blob'] for tok in tokens):
+                continue
+            filtered.append(item)
+        if dedupe:
+            filtered = _dedupe_items(filtered)
+        else:
+            filtered = [{**it, 'duplicate_count': 1, 'duplicate_handles': []} for it in filtered]
 
     if sort_by == 'largest':
         filtered.sort(key=lambda it: (it['bytes'], it['created_at'], it['post_id']), reverse=True)
@@ -265,29 +452,8 @@ def _public_item(item: dict) -> dict:
 def query_media_hub(base, params: dict | None = None) -> dict:
     """Query all saved media across the entire local library with search, filters, and dedupe."""
     params = params or {}
-    base = Path(base)
-    accounts, all_items = _scan_library(base)
-
-    # Global library summary stats (independent of active filters).
-    source_counts = {'wayback': 0, 'live_cdn': 0, 'common_crawl': 0, 'hls': 0, 'other': 0}
-    total_images = total_videos = total_bytes = 0
-    unique_keys = set()
-    no_sha_count = 0
-    for it in all_items:
-        source_counts[it['source_group']] = source_counts.get(it['source_group'], 0) + 1
-        total_bytes += it['bytes']
-        if it['kind'] == 'video':
-            total_videos += 1
-        else:
-            total_images += 1
-        if it['sha256'] and it['bytes'] > 0:
-            unique_keys.add((it['sha256'], it['bytes']))
-        else:
-            no_sha_count += 1
-    unique_total = len(unique_keys) + no_sha_count
-    missing_total = sum(a['missing'] for a in accounts)
-
-    filtered = _filter_and_sort(all_items, params)
+    snap = _get_library_snapshot(Path(base))
+    filtered = _filter_and_sort(snap, params)
     try:
         offset = max(0, int(params.get('offset') or 0))
     except (ValueError, TypeError):
@@ -303,18 +469,8 @@ def query_media_hub(base, params: dict | None = None) -> dict:
         'offset': offset,
         'limit': limit,
         'has_more': offset + len(page) < len(filtered),
-        'summary': {
-            'collections': len(accounts),
-            'total_media': len(all_items),
-            'unique_media': unique_total,
-            'duplicate_items': max(0, len(all_items) - unique_total),
-            'images': total_images,
-            'videos': total_videos,
-            'total_bytes': total_bytes,
-            'missing_total': missing_total,
-            'sources': source_counts,
-        },
-        'accounts': accounts,
+        'summary': snap['summary'],
+        'accounts': snap['accounts'],
     }
 
 
@@ -329,8 +485,8 @@ def build_media_hub_zip(
 ) -> tuple[Path | None, int, int]:
     """Pack filtered library media into a temporary ZIP_STORED archive. Caller deletes the temp file."""
     base = Path(base)
-    _, all_items = _scan_library(base)
-    filtered = _filter_and_sort(all_items, params or {})
+    snap = _get_library_snapshot(base)
+    filtered = _filter_and_sort(snap, params or {})
     if not filtered:
         return None, 0, 0
     with tempfile.NamedTemporaryFile(prefix='sgj-hub-', suffix='.zip', delete=False) as tmp:

@@ -453,16 +453,27 @@ class CommonCrawlSource:
             f"nitter.net/{handle}/status/",
         )
         post_ids, page_rows, seen_warc = set(), [], set()
-        for index in indexes:
-            for pattern in patterns:
-                self.check()
-                try:
-                    _, rows = self._query(index, pattern, "prefix")
-                except Exception as error:
-                    if type(error).__name__ in {"Cancelled", "CancelledError"} or getattr(error, "batch_stop", False):
-                        raise
-                    continue
-                for row in rows:
+        jobs = [(index, pattern) for index in indexes for pattern in patterns]
+        def _query_one(job):
+            index, pattern = job
+            self.check()
+            try:
+                _, rows = self._query(index, pattern, "prefix")
+                return rows, None
+            except Exception as error:
+                if type(error).__name__ in {"Cancelled", "CancelledError"} or getattr(error, "batch_stop", False):
+                    return [], error
+                return [], None
+        if len(jobs) >= 2:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(3, len(jobs))) as pool:
+                query_results = list(pool.map(_query_one, jobs))
+        else:
+            query_results = [_query_one(j) for j in jobs]
+        for rows, err in query_results:
+            if err is not None:
+                raise err
+            for row in rows:
                     url = row.get("url", "")
                     m = re.search(rf"/{re.escape(handle)}/status(?:es)?/([0-9]{{1,25}})(?:/|\?|$)", url, re.I)
                     if not m:

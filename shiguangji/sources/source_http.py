@@ -60,12 +60,54 @@ class SourceRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+_FAST_CDN_HOSTS = {'pbs.twimg.com', 'video.twimg.com', 'p.twimg.com', 'data.commoncrawl.org'}
+_METADATA_API_HOSTS = {'api.fxtwitter.com', 'api.vxtwitter.com', 'cdn.syndication.twimg.com'}
+
+
 class SourceClient(CancellableClient):
     def __init__(self, stop=None, log=lambda message: None, proxy='', delay=0.8, max_requests=650, budget=None):
         self.budget, self.stop = budget, stop or threading.Event()
         self.log, self.delay, self.max_requests = log, delay, max_requests
         self.requests, self.last, self.failures, self.blocked, self.retry_policy = 0, 0.0, {}, set(), None
+        self._lock = threading.RLock()
+        self._host_next = {}
+        self._host_delay = {}
         self.opener = build_http_opener(SourceRedirect(), proxy, '代理地址应为 HTTP 或 HTTPS 地址。')
+
+    def _base_delay_for(self, host):
+        if self.delay <= 0:
+            return 0.0
+        if host in _FAST_CDN_HOSTS:
+            return min(self.delay, 0.04)
+        if host in _METADATA_API_HOSTS:
+            return min(self.delay, 0.20)
+        if host == 'index.commoncrawl.org':
+            return max(min(self.delay, 0.55), 0.55)
+        return self.delay
+
+    def _reserve_slot(self, host):
+        base = self._base_delay_for(host)
+        if base <= 0:
+            return 0.0
+        with self._lock:
+            now_t = time.monotonic()
+            pace = max(base, self._host_delay.get(host, base))
+            next_at = self._host_next.get(host, 0.0)
+            wait_for = max(0.0, next_at - now_t)
+            self._host_next[host] = max(now_t, next_at) + pace
+            self.last = now_t
+            return wait_for
+
+    def _note_host_result(self, host, ok):
+        base = self._base_delay_for(host)
+        if base <= 0:
+            return
+        with self._lock:
+            cur = self._host_delay.get(host, base)
+            if ok:
+                self._host_delay[host] = max(base, cur * 0.85)
+            else:
+                self._host_delay[host] = min(2.0, max(base * 2.5, cur * 1.8))
 
     def open(self, url, headers=None):
         self.check()
@@ -79,21 +121,26 @@ class SourceClient(CancellableClient):
         if any(k.lower() not in {'range', 'accept', 'accept-encoding'} or (k.lower() == 'accept-encoding' and v != 'identity')
                for k, v in supplied.items()):
             raise SourceError('多源恢复不发送登录凭据或任意请求头。')
-        if host in self.blocked:
-            raise SourceError(f'{host} 本轮连续连接失败，暂时停止请求；下轮可重试。', request_sent=False)
+        with self._lock:
+            if host in self.blocked:
+                raise SourceError(f'{host} 本轮连续连接失败，暂时停止请求；下轮可重试。', request_sent=False)
         sent, last_status = False, 0
         max_attempts = 3 if host == 'index.commoncrawl.org' else 2
         for attempt in range(max_attempts):
             self.check()
-            if self.requests >= self.max_requests:
-                if self.budget:
-                    self.budget.finish('source_limit', '达到本批多源请求上限')
-                detail = f' 上次返回 HTTP {last_status}。' if last_status else ''
-                raise SourceError('达到本轮多源请求上限，剩余项目可继续恢复。' + detail, last_status, request_sent=sent)
-            self.wait(max(self.delay, 1.5 if host == 'index.commoncrawl.org' else 0) - (time.monotonic() - self.last))
+            with self._lock:
+                if self.requests >= self.max_requests:
+                    if self.budget:
+                        self.budget.finish('source_limit', '达到本批多源请求上限')
+                    detail = f' 上次返回 HTTP {last_status}。' if last_status else ''
+                    raise SourceError('达到本轮多源请求上限，剩余项目可继续恢复。' + detail, last_status, request_sent=sent)
+            wait_for = self._reserve_slot(host)
+            if wait_for > 0:
+                self.wait(wait_for)
             if self.budget:
                 self.budget.before_request()
-            self.last, self.requests = time.monotonic(), self.requests + 1
+            with self._lock:
+                self.requests += 1
             try:
                 sent = True
                 default_timeout = 35 if host in {'index.commoncrawl.org', 'data.commoncrawl.org'} else 20
@@ -105,7 +152,9 @@ class SourceClient(CancellableClient):
                 except Exception:
                     response.close()
                     raise
-                self.failures[host] = 0
+                with self._lock:
+                    self.failures[host] = 0
+                self._note_host_result(host, True)
                 return self.wrap_tracked(response, url)
             except (HTTPError, URLError, TimeoutError, OSError, HTTPException) as error:
                 is_http = isinstance(error, HTTPError)
@@ -114,14 +163,18 @@ class SourceClient(CancellableClient):
                 pause = min(60, max(3 * (attempt + 1), self.retry_after_header(error, 3 * (attempt + 1)))) if is_http else 3 * (attempt + 1)
                 if is_http:
                     error.close()
+                with self._lock:
+                    if transient:
+                        self.failures[host] = self.failures.get(host, 0) + 1
+                        if self.failures[host] >= (5 if host == 'index.commoncrawl.org' else 3):
+                            self.blocked.add(host)
+                    else:
+                        # A definite HTTP answer proves reachability (e.g. CDX 404 empty result).
+                        self.failures[host] = 0
+                    is_blocked = host in self.blocked
                 if transient:
-                    self.failures[host] = self.failures.get(host, 0) + 1
-                    if self.failures[host] >= (5 if host == 'index.commoncrawl.org' else 3):
-                        self.blocked.add(host)
-                else:
-                    # A definite HTTP answer proves reachability (e.g. CDX 404 empty result).
-                    self.failures[host] = 0
-                if not transient or attempt + 1 == max_attempts or host in self.blocked:
+                    self._note_host_result(host, False)
+                if not transient or attempt + 1 == max_attempts or is_blocked:
                     if self.retry_policy:
                         self.retry_policy.failure(url, status, pause)
                     raise SourceError(f'{host} 请求失败：HTTP {status}' if status else f'{host} 连接失败：{type(error).__name__}', status) from error

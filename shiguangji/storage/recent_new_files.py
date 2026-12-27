@@ -18,6 +18,7 @@ _VIDEO_EXTS = {'.mp4', '.webm', '.mov'}
 _lock = threading.RLock()
 _cache = {}
 _saved_cache = {}
+_count_cache = {}
 
 
 def _valid_path(path):
@@ -125,7 +126,29 @@ def _merged_existing(base, *, live_handle='', live_items=()):
 
 
 def recent_new_files_count(base, *, live_handle='', live_items=()):
-    return len(_merged_existing(base, live_handle=live_handle, live_items=live_items))
+    base = Path(base)
+    if live_handle and live_items:
+        return len(_merged_existing(base, live_handle=live_handle, live_items=live_items))
+    path = base / JOURNAL_NAME
+    try:
+        jstamp = file_stamp(path)
+    except OSError:
+        return 0
+    try:
+        dir_mtime = base.stat().st_mtime_ns
+    except OSError:
+        dir_mtime = 0
+    key = str(base)
+    with _lock:
+        cached = _count_cache.get(key)
+        if cached and cached[0] == (jstamp, dir_mtime):
+            return cached[1]
+    count = len(_merged_existing(base))
+    with _lock:
+        _count_cache[key] = ((jstamp, dir_mtime), count)
+        while len(_count_cache) > 16:
+            _count_cache.pop(next(iter(_count_cache)))
+    return count
 
 
 def read_recent_new_files(base, *, live_handle='', live_items=(), limit=300):

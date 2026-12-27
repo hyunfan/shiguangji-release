@@ -59,3 +59,5 @@ def delete_collection(base, handle):
                 catalog.db.execute('DELETE FROM settings WHERE key=?', ('alias_search:' + handle,))
         finally:
             catalog.close()
+    from shiguangji.storage.media_hub import invalidate_media_hub
+    invalidate_media_hub(root)

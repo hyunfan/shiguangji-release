@@ -22,7 +22,8 @@ from shiguangji.core.archive_support import ROOT, DATA
 from shiguangji.storage.collection_export import make_zip
 from shiguangji.platforms.platform_registry import platform_for
 from shiguangji.storage.collection_lock import CollectionBusy, collection_lock
-from shiguangji.platforms.platform_accounts import account_input
+from shiguangji.platforms.account_identity import snapshots_bulk as _x_snapshots_bulk
+from shiguangji.platforms.platform_accounts import account_input, empty_identity, is_instagram
 from shiguangji.collect.instagram_archive import InstagramCollector
 from shiguangji.storage.collection_delete import delete_collection  # noqa: F401 - read by shiguangji.web via Handler.env
 from shiguangji.system.power_guard import prevent_idle_sleep
@@ -67,6 +68,34 @@ def canonical_handle(base, handle):
 
 def identity_snapshot(base, handle):
     return platform_for(handle).identity(base,handle)
+
+
+identity_snapshot._is_default = True
+
+
+def identity_snapshots_bulk(base, handles):
+    x_handles = [h for h in handles if not is_instagram(h)]
+    result = {h: empty_identity(h) for h in handles if is_instagram(h)}
+    if x_handles:
+        result.update(_x_snapshots_bulk(base, x_handles))
+    return result
+
+
+def _warm_library_caches(base):
+    try:
+        from shiguangji.storage.media_hub import warm_media_hub
+        from shiguangji.storage.collection_reader import read_summary
+        warm_media_hub(base)
+        folders = [p.parent for p in Path(base).glob('*/manifest.json')]
+        if folders:
+            identity_snapshots_bulk(base, [f.name for f in folders])
+            for f in folders:
+                try:
+                    read_summary(f)
+                except (OSError, ValueError, KeyError):
+                    pass
+    except Exception:
+        pass
 
 
 def guard_status(root, port):
@@ -171,6 +200,7 @@ def main():
     TASKS.task_queue()
     CLOUD = CloudBackup(TASKS.base)
     CLOUD.start()
+    threading.Thread(target=_warm_library_caches, args=(TASKS.base,), daemon=True, name='cache-warmer').start()
     print(f"X Wayback Library: {url}  (Ctrl+C to stop)")
     print(f"Library folder: {TASKS.base}")
     if args.open:

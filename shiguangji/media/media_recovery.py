@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 from urllib.parse import unquote, urlsplit
 from shiguangji.core.archive_support import age_seconds, media_context, now, replay
 from shiguangji.core.archive_urls import unescape_urls
@@ -123,6 +124,7 @@ class RecoveryEngine:
         self.archived_requests = self.archived_failures = 0
         self.live_mirror_dead_streak = 0
         self.live_mirror_disabled = False
+        self._lock = threading.RLock()
         if archived_sources is None:
             from shiguangji.sources.archived_sources import ArchivedSources
             archived_sources = ArchivedSources(self.archived_read, self.http.check, collector.log)
@@ -176,9 +178,10 @@ class RecoveryEngine:
         if m.get('reference_only'):
             m['recovered_video_url'] = origin
         self.record(m, source, 'saved', url=origin, evidence_url=evidence, captured_at=captured_at)
-        self.stats['recovered'] += 1
-        if hasattr(self.c, 'mark_saved'):
-            self.c.mark_saved(m)
+        with self._lock:
+            self.stats['recovered'] += 1
+            if hasattr(self.c, 'mark_saved'):
+                self.c.mark_saved(m)
         self.c.log(f"已补回 {'视频' if m['kind'] == 'video' else '图片'} · #{p['id']} · {source}")
 
     def media_saved(self, m):
@@ -567,7 +570,13 @@ class RecoveryEngine:
 
     def _run_window(self, window, total_posts):
         deep_queue = []
-        # Pass 1 (Fast high-yield pass): sibling reuse, live-only HLS, live CDN & public metadata.
+        budget = getattr(self.http, 'budget', None)
+        rem_budget = (budget.max_requests - budget.requests) if budget is not None else 999
+        rem_http = (self.http.max_requests - self.http.requests) if hasattr(self.http, 'max_requests') else 999
+        rem_slots = min(rem_budget, rem_http)
+        can_cross_parallel = (isinstance(self.http, SourceClient) or getattr(self.http, '_parallel_safe', False)) and rem_slots >= 2
+        prepared = []
+        # Step 1A: Prepare active items & fast local sibling video reuse across window.
         for number, (p, pending) in window:
             self.http.check()
             self.c.progress(completed=number - 1, total=total_posts)
@@ -590,86 +599,177 @@ class RecoveryEngine:
             if not active:
                 self.c.progress(completed=number, total=total_posts)
                 continue
-            self.c.log(f"多源恢复 {number}/{total_posts} · #{p['id']}")
-            unresolved, post_attempted = [], {}
-            direct_batch = [m for m in active if m['kind'] == 'image' and not m.get('reference_only')]
-            if len(direct_batch) >= 2 and len(direct_batch) == len(active):
-                def _direct_img(item):
-                    self.http.check()
-                    item['recovery_error_kind'] = ''
-                    cands = [(u, p['url']) for u in image_variants(item)] + self.local_candidates.get(item['key'], [])
-                    ok = self.direct(p, item, cands, post_attempted)
-                    return item, ok
-                self.stats['checked'] += len(direct_batch)
-                with ThreadPoolExecutor(max_workers=min(4, len(direct_batch))) as pool:
-                    results = list(pool.map(_direct_img, direct_batch))
-                for item, ok in results:
-                    if not ok:
-                        unresolved.append(item)
-                    self.checkpoint_media(p, item, ok)
-            else:
+            prepared.append((number, p, active))
+
+        # Step 1B: Pass 1 direct live_cdn across the 24-post window (parallel when http is thread-safe).
+        after_direct = []
+        if can_cross_parallel and len(prepared) >= 2:
+            self.c.log(f"多源并发直链补全 {prepared[0][0]}–{prepared[-1][0]}/{total_posts}（本窗 {len(prepared)} 帖）")
+            def _direct_post(entry):
+                number, p, active = entry
+                post_attempted, unresolved = {}, []
                 for m in active:
                     self.http.check()
                     if self._reuse_sibling_video(p, m):
-                        self.checkpoint_media(p, m, True)
                         continue
-                    self.stats['checked'] += 1
+                    with self._lock:
+                        self.stats['checked'] += 1
                     m['recovery_error_kind'] = ''
-                    finished = False
-                    try:
-                        if m['kind'] == 'hls':
-                            if self.hls(p, m, post_attempted, allow_wayback=False):
-                                finished = True
-                            else:
-                                unresolved.append(m)
-                            continue
-                        candidates = [(u, p['url']) for u in image_variants(m) if not m.get('reference_only') or ((it := media_item(u)) and related(m, it))]
-                        if m.get('recovered_video_url'):
-                            candidates.insert(0, (m['recovered_video_url'], m.get('source_evidence', '')))
-                        candidates += self.local_candidates.get(m['key'], [])
-                        if not self.direct(p, m, candidates, post_attempted):
+                    if m['kind'] == 'hls':
+                        if not self.hls(p, m, post_attempted, allow_wayback=False):
                             unresolved.append(m)
-                    finally:
-                        self.checkpoint_media(p, m, finished)
-            if unresolved and p.get('content_reason') != 'restricted':
-                discovered, current_reports, still_deep = self.hls_candidates.get(p['id']), {}, []
-                for m in unresolved:
-                    self.http.check()
-                    if self._reuse_sibling_video(p, m):
-                        self.checkpoint_media(p, m, True)
                         continue
-                    if m['kind'] == 'video' or m.get('reference_only') or (m['kind'] == 'image' and not is_cover(m)):
-                        if discovered is None:
-                            if self.live_mirror_disabled:
-                                discovered = self.hls_candidates[p['id']] = []
-                            else:
-                                previous_reports = dict(p.get('source_checks', {}))
-                                kwargs = {'enable_mirrors': self.c.options.get('public_mirrors', True)}
-                                if self._uses_default_discover:
-                                    kwargs['fast_stop'] = True
-                                discovered = self.hls_candidates[p['id']] = self.discover(
-                                    p, self.http.fetch, self.http.check, self.c.log, **kwargs)
-                                current_reports = {s: r for s, r in p.get('source_checks', {}).items() if r is not previous_reports.get(s)}
-                                statuses = {r.get('status') for r in current_reports.values() if isinstance(r, dict)}
-                                if discovered or statuses & {'found', 'no_media'}:
-                                    self.live_mirror_dead_streak = 0
-                                elif 'not_found' in statuses and statuses <= {'not_found', 'unavailable', 'restricted'}:
-                                    self.live_mirror_dead_streak += 1
-                                    if self.live_mirror_dead_streak >= 8:
-                                        self.live_mirror_disabled = True
-                                        self.c.log("现网公开接口连续 8 条帖子均已失效，本批后续直接优先检索 Wayback 与 Common Crawl 历史存档。")
-                        self._record_public_reports(m, current_reports)
-                        cands = [(u, it.get('evidence_url', '')) for it in discovered if related(m, it) for u in it['urls']]
-                        if self.direct(p, m, cands, post_attempted):
+                    candidates = [(u, p['url']) for u in image_variants(m) if not m.get('reference_only') or ((it := media_item(u)) and related(m, it))]
+                    if m.get('recovered_video_url'):
+                        candidates.insert(0, (m['recovered_video_url'], m.get('source_evidence', '')))
+                    candidates += self.local_candidates.get(m['key'], [])
+                    if not self.direct(p, m, candidates, post_attempted):
+                        unresolved.append(m)
+                return number, p, unresolved, post_attempted
+            with ThreadPoolExecutor(max_workers=min(6, len(prepared))) as pool:
+                direct_results = list(pool.map(_direct_post, prepared))
+            dirty_posts = [p for _, p, _, _ in direct_results]
+            if hasattr(self.c.store, 'save_posts'):
+                self.c.store.save_posts(dirty_posts)
+            else:
+                for p in dirty_posts:
+                    self.c.store.save_post(p)
+            self.c.checkpoint('running')
+            for number, p, unresolved, post_attempted in direct_results:
+                if not unresolved:
+                    self.c.progress(completed=number, total=total_posts)
+                else:
+                    after_direct.append((number, p, unresolved, post_attempted))
+        else:
+            for number, p, active in prepared:
+                self.c.log(f"多源恢复 {number}/{total_posts} · #{p['id']}")
+                unresolved, post_attempted = [], {}
+                direct_batch = [m for m in active if m['kind'] == 'image' and not m.get('reference_only')]
+                if len(direct_batch) >= 2 and len(direct_batch) == len(active):
+                    def _direct_img(item):
+                        self.http.check()
+                        item['recovery_error_kind'] = ''
+                        cands = [(u, p['url']) for u in image_variants(item)] + self.local_candidates.get(item['key'], [])
+                        ok = self.direct(p, item, cands, post_attempted)
+                        return item, ok
+                    self.stats['checked'] += len(direct_batch)
+                    with ThreadPoolExecutor(max_workers=min(4, len(direct_batch))) as pool:
+                        results = list(pool.map(_direct_img, direct_batch))
+                    for item, ok in results:
+                        if not ok:
+                            unresolved.append(item)
+                        self.checkpoint_media(p, item, ok)
+                else:
+                    for m in active:
+                        self.http.check()
+                        if self._reuse_sibling_video(p, m):
                             self.checkpoint_media(p, m, True)
                             continue
-                    still_deep.append(m)
-                unresolved = still_deep
-            if unresolved:
-                deep_queue.append((number, p, unresolved, post_attempted))
-            else:
-                self.c.store.save_post(p)
-                self.c.progress(completed=number, total=total_posts)
+                        self.stats['checked'] += 1
+                        m['recovery_error_kind'] = ''
+                        finished = False
+                        try:
+                            if m['kind'] == 'hls':
+                                if self.hls(p, m, post_attempted, allow_wayback=False):
+                                    finished = True
+                                else:
+                                    unresolved.append(m)
+                                continue
+                            candidates = [(u, p['url']) for u in image_variants(m) if not m.get('reference_only') or ((it := media_item(u)) and related(m, it))]
+                            if m.get('recovered_video_url'):
+                                candidates.insert(0, (m['recovered_video_url'], m.get('source_evidence', '')))
+                            candidates += self.local_candidates.get(m['key'], [])
+                            if not self.direct(p, m, candidates, post_attempted):
+                                unresolved.append(m)
+                        finally:
+                            self.checkpoint_media(p, m, finished)
+                if not unresolved:
+                    self.c.store.save_post(p)
+                    self.c.progress(completed=number, total=total_posts)
+                else:
+                    after_direct.append((number, p, unresolved, post_attempted))
+
+        # Step 1C: Public mirror discovery (parallel waves of 4 when thread-safe, preserving 8-miss circuit breaker).
+        def _resolve_public(entry):
+            number, p, unresolved, post_attempted = entry
+            if not unresolved or p.get('content_reason') == 'restricted':
+                return number, p, unresolved, post_attempted, False, None
+            with self._lock:
+                discovered = self.hls_candidates.get(p['id'])
+                mirror_disabled = self.live_mirror_disabled
+            current_reports, still_deep, ran_live, statuses = {}, [], False, set()
+            for m in unresolved:
+                self.http.check()
+                if self._reuse_sibling_video(p, m):
+                    continue
+                if m['kind'] == 'video' or m.get('reference_only') or (m['kind'] == 'image' and not is_cover(m)):
+                    if discovered is None:
+                        if mirror_disabled:
+                            discovered = []
+                            with self._lock:
+                                self.hls_candidates[p['id']] = discovered
+                        else:
+                            previous_reports = dict(p.get('source_checks', {}))
+                            kwargs = {'enable_mirrors': self.c.options.get('public_mirrors', True)}
+                            if self._uses_default_discover:
+                                kwargs['fast_stop'] = True
+                            discovered = self.discover(p, self.http.fetch, self.http.check, self.c.log, **kwargs)
+                            with self._lock:
+                                self.hls_candidates[p['id']] = discovered
+                            current_reports = {s: r for s, r in p.get('source_checks', {}).items() if r is not previous_reports.get(s)}
+                            statuses = {r.get('status') for r in current_reports.values() if isinstance(r, dict)}
+                            ran_live = True
+                    self._record_public_reports(m, current_reports)
+                    cands = [(u, it.get('evidence_url', '')) for it in discovered if related(m, it) for u in it['urls']]
+                    if self.direct(p, m, cands, post_attempted):
+                        continue
+                still_deep.append(m)
+            return number, p, still_deep, post_attempted, ran_live, (bool(discovered), statuses)
+
+        if can_cross_parallel and len(after_direct) >= 2:
+            for w_start in range(0, len(after_direct), 4):
+                wave = after_direct[w_start:w_start + 4]
+                with ThreadPoolExecutor(max_workers=min(4, len(wave))) as pool:
+                    wave_res = list(pool.map(_resolve_public, wave))
+                dirty = []
+                for number, p, still_deep, post_attempted, ran_live, meta in wave_res:
+                    dirty.append(p)
+                    if ran_live and meta is not None:
+                        has_disc, statuses = meta
+                        if has_disc or statuses & {'found', 'no_media'}:
+                            self.live_mirror_dead_streak = 0
+                        elif 'not_found' in statuses and statuses <= {'not_found', 'unavailable', 'restricted'}:
+                            self.live_mirror_dead_streak += 1
+                            if self.live_mirror_dead_streak >= 8 and not self.live_mirror_disabled:
+                                self.live_mirror_disabled = True
+                                self.c.log("现网公开接口连续 8 条帖子均已失效，本批后续直接优先检索 Wayback 与 Common Crawl 历史存档。")
+                    if still_deep:
+                        deep_queue.append((number, p, still_deep, post_attempted))
+                    else:
+                        self.c.progress(completed=number, total=total_posts)
+                if dirty and hasattr(self.c.store, 'save_posts'):
+                    self.c.store.save_posts(dirty)
+                elif dirty:
+                    for p in dirty:
+                        self.c.store.save_post(p)
+                self.c.checkpoint('running')
+        else:
+            for entry in after_direct:
+                number, p, still_deep, post_attempted, ran_live, meta = _resolve_public(entry)
+                if ran_live and meta is not None:
+                    has_disc, statuses = meta
+                    if has_disc or statuses & {'found', 'no_media'}:
+                        self.live_mirror_dead_streak = 0
+                    elif 'not_found' in statuses and statuses <= {'not_found', 'unavailable', 'restricted'}:
+                        self.live_mirror_dead_streak += 1
+                        if self.live_mirror_dead_streak >= 8 and not self.live_mirror_disabled:
+                            self.live_mirror_disabled = True
+                            self.c.log("现网公开接口连续 8 条帖子均已失效，本批后续直接优先检索 Wayback 与 Common Crawl 历史存档。")
+                if still_deep:
+                    deep_queue.append((number, p, still_deep, post_attempted))
+                else:
+                    self.c.store.save_post(p)
+                    self.c.progress(completed=number, total=total_posts)
         # Pass 2 (Deep historical archive pass): Wayback configs/embeds/MP4/HLS and Common Crawl.
         for number, p, unresolved, post_attempted in deep_queue:
             self.http.check()

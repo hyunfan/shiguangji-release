@@ -2,6 +2,7 @@
 
 ``env`` is the application module; see ``shiguangji.web``.
 """
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -194,12 +195,13 @@ def identity(h, env, path):
     return h.json(env.identity_snapshot(env.TASKS.base, username(path.rsplit("/", 1)[1])))
 
 
-def collection_entry(env, folder):
+def collection_entry(env, folder, *, summary_doc=None, ident=None):
     tasks = env.TASKS
-    m = read_summary(folder)
+    m = summary_doc if summary_doc is not None else read_summary(folder)
     key = username(m['username'])
     busy = tasks.collection_active(m['username'], key)
-    ident = env.identity_snapshot(tasks.base, key)
+    if ident is None:
+        ident = env.identity_snapshot(tasks.base, key)
     m['identity'] = ident
     entry_summary = tasks.reconcile_summary(collection_summary(m, tasks.job, busy))
     if m["status"] == "running" and not busy:
@@ -216,10 +218,59 @@ def collection_entry(env, folder):
 
 
 def collections(h, env, path):
-    result = []
-    for p in sorted(env.TASKS.base.glob("*/manifest.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    base = env.TASKS.base
+    folders = []
+    try:
+        with os.scandir(base) as entries:
+            for e in entries:
+                if not e.is_dir(follow_symlinks=False) or e.name.startswith('.'):
+                    continue
+                folder = Path(e.path)
+                mpath = folder / 'manifest.json'
+                try:
+                    st = mpath.stat()
+                except OSError:
+                    continue
+                folders.append((st.st_mtime_ns, folder))
+    except OSError:
+        return h.json([])
+    folders.sort(key=lambda pair: pair[0], reverse=True)
+    ordered_folders = [f for _, f in folders]
+
+    def _safe_summary(folder):
         try:
-            result.append(collection_entry(env, p.parent))
+            return folder, read_summary(folder)
+        except (OSError, ValueError, KeyError):
+            return folder, None
+
+    if len(ordered_folders) >= 8:
+        with ThreadPoolExecutor(max_workers=min(8, len(ordered_folders))) as pool:
+            loaded = list(pool.map(_safe_summary, ordered_folders))
+    else:
+        loaded = [_safe_summary(f) for f in ordered_folders]
+
+    valid = []
+    for folder, doc in loaded:
+        if doc is None:
+            continue
+        try:
+            key = username(doc['username'])
+        except (KeyError, ValueError, TypeError):
+            continue
+        valid.append((folder, doc, key))
+
+    bulk_ident = None
+    if getattr(env.identity_snapshot, '_is_default', False) and hasattr(env, 'identity_snapshots_bulk'):
+        try:
+            bulk_ident = env.identity_snapshots_bulk(base, [k for _, _, k in valid])
+        except Exception:
+            bulk_ident = None
+
+    result = []
+    for folder, doc, key in valid:
+        try:
+            ident = bulk_ident.get(key) if bulk_ident is not None else None
+            result.append(collection_entry(env, folder, summary_doc=doc, ident=ident))
         except (OSError, ValueError, KeyError):
             continue
     return h.json(result)

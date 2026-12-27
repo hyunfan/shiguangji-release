@@ -4,6 +4,7 @@ The handler validates Host, token and Origin, parses bodies, maps errors to stat
 and dispatches to the route tables. Application state is read from ``env`` (the
 ``app.py`` module) at request time.
 """
+import gzip
 import json
 import logging
 import os
@@ -35,6 +36,7 @@ class LocalServer(ThreadingHTTPServer):
 
 
 class LocalHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     server_version = "XWaybackLibrary/" + VERSION
     env = None  # the application module, set by the entry script's subclass
 
@@ -50,11 +52,17 @@ class LocalHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", CSP)
 
     def json(self, value, code=200, etag=""):
-        data = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        use_gzip = len(data) >= 8192 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        if use_gzip:
+            data = gzip.compress(data, compresslevel=1)
         self.send_response(code)
         self.headers_common()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "private, no-cache" if etag else "no-store")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         if etag:
             self.send_header("ETag", etag)
         self.send_header("Content-Length", str(len(data)))
@@ -66,6 +74,7 @@ class LocalHandler(BaseHTTPRequestHandler):
         self.headers_common()
         self.send_header("ETag", etag)
         self.send_header("Cache-Control", "private, no-cache")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def file(self, path, attachment="", mime=None):

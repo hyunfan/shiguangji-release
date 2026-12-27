@@ -46,16 +46,21 @@ def publish_manifest(folder, manifest, offline=True):
     """Publish metadata/assets without replacing content from a missing database."""
     folder = Path(folder)
     manifest['media_inventory'] = inventory(manifest.get('posts', []))
-    raw = json.dumps(manifest, ensure_ascii=False, indent=2).encode('utf-8')
+    if offline:
+        raw = json.dumps(manifest, ensure_ascii=False, indent=2).encode('utf-8')
+    else:
+        raw = json.dumps(manifest, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     raw_sha = hashlib.sha256(raw).hexdigest()
-    atomic_write_bytes(folder / 'manifest.json', raw)
+    atomic_write_bytes(folder / 'manifest.json', raw, sync=offline)
     from shiguangji.storage.collection_reader import publish_summary
     publish_summary(folder, manifest, raw, revision=raw_sha)
+    from shiguangji.storage.media_hub import invalidate_media_hub
+    invalidate_media_hub(folder.parent)
     hashes = {'manifest.json': raw_sha}
     if not offline:
         return hashes
     require_space(folder, len(raw) * 3)
-    data_js = ('window.ARCHIVE_DATA=' + json.dumps(manifest, ensure_ascii=False).replace('<', '\\u003c').replace('\u2028', '\\u2028').replace('\u2029', '\\u2029') + ';').encode('utf-8')
+    data_js = ('window.ARCHIVE_DATA=' + json.dumps(manifest, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c').replace('\u2028', '\\u2028').replace('\u2029', '\\u2029') + ';').encode('utf-8')
     atomic_write_bytes(folder / 'data.js', data_js, sync=False)
     hashes['data.js'] = hashlib.sha256(data_js).hexdigest()
     for target_name, src_rel in (('gallery.js', 'static/gallery.js'), ('style.css', 'static/style.css'), ('index.html', 'static/offline.html')):
@@ -67,8 +72,9 @@ def publish_manifest(folder, manifest, offline=True):
     return hashes
 
 
-def export_collection(store, status, errors, full=True, run_info=None):
-    posts = store.posts()
+def export_collection(store, status, errors, full=True, run_info=None, *, posts=None):
+    if posts is None:
+        posts = store.posts()
     media = [m for p in posts for m in p["media"]]
     recoverable = [m for m in media if m['status'] != 'saved' and m['kind'] in {'image', 'video','hls'}]
     counts = {"posts": len(posts), "text": sum(bool(p["text"]) for p in posts),
@@ -215,11 +221,35 @@ def make_zip(folder):
     with collection_lock(folder):
         return _make_zip_locked(folder)
 
+def _iter_files_fast(folder: Path):
+    """Walk all files under folder using os.scandir (much faster than Path.rglob on Windows)."""
+    result = []
+    stack = [(folder, '')]
+    while stack:
+        cur, rel_prefix = stack.pop()
+        try:
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    rel = f'{rel_prefix}{entry.name}'
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((Path(entry.path), f'{rel}/'))
+                    elif entry.is_file(follow_symlinks=False):
+                        result.append((rel, Path(entry.path), entry.stat(follow_symlinks=False).st_size))
+        except OSError:
+            continue
+    result.sort(key=lambda item: item[0])
+    return result
+
+
+_STORED_MEDIA_SUFFIXES = {'.jpg', '.jpeg', '.png', '.gif', '.mp4', '.webm', '.webp', '.avif', '.mov'}
+
+
 def _make_zip_locked(folder):
     from shiguangji.storage.compressed_files import open_stored
     import shutil
     folder = Path(folder)
-    require_space(folder, sum(p.stat().st_size for p in folder.rglob('*') if p.is_file()))
+    files = _iter_files_fast(folder)
+    require_space(folder, sum(sz for _, _, sz in files))
     manifest_bytes = (folder / 'manifest.json').read_bytes()
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     generation = read_json(folder / 'generation.json')
@@ -232,14 +262,14 @@ def _make_zip_locked(folder):
         hashes = publish_manifest(folder, manifest)
         generation = export_offline(folder, manifest, known_hashes=hashes)
         manifest_sha = hashes['manifest.json']
+        files = _iter_files_fast(folder)
     target = folder.parent / (folder.name + "-合集.zip")
     temp = target.with_suffix(".zip.part")
-    with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=4, allowZip64=True) as z:
-        for path in sorted(folder.rglob("*")):
-            relative = path.relative_to(folder).as_posix()
+    with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as z:
+        for relative, path, _ in files:
             if relative.startswith('.hls-cache/') or (relative.startswith('posts/') and relative not in generation['files']):
                 continue
-            if path.name not in {'summary.json', '.network-retry.json'} and path.is_file() and path.suffix not in {".part", ".tmp", ".sqlite", ".bak", ".lock"}:
+            if path.name not in {'summary.json', '.network-retry.json'} and path.suffix.lower() not in {".part", ".tmp", ".sqlite", ".bak", ".lock"}:
                 if relative.startswith('raw/') and path.name.endswith('.txt.gz'):
                     logical = path.with_suffix('')
                     if logical.exists():
@@ -249,7 +279,7 @@ def _make_zip_locked(folder):
                     with open_stored(logical) as reader, z.open(info, 'w', force_zip64=True) as writer:
                         shutil.copyfileobj(reader, writer, 1024 * 1024)
                     continue
-                compression = zipfile.ZIP_STORED if path.suffix in {".jpg", ".png", ".gif", ".mp4", ".webm", ".webp", ".avif"} else zipfile.ZIP_DEFLATED
+                compression = zipfile.ZIP_STORED if path.suffix.lower() in _STORED_MEDIA_SUFFIXES else zipfile.ZIP_DEFLATED
                 z.write(path, arcname=folder.name + "/" + relative, compress_type=compression)
     replace_file(temp, target)
     write_json(target.with_suffix(".zip.json"), {

@@ -1,4 +1,5 @@
 """Bounded text/attachment fallback for exact, publicly accessible X posts."""
+from concurrent.futures import ThreadPoolExecutor
 import time
 from datetime import datetime
 from shiguangji.sources.public_sources import discover
@@ -48,12 +49,19 @@ def recover_posts(collector):
         )
     live_dead_streak = 0
     live_disabled = False
-    for post in candidates:
-        if report['checked']>=12 or time.monotonic()-start>=90:break
-        http.check();collector.visit_post('content',post)
-        before=len(post['media'])
-        try:
-            items = []
+    batch_candidates = candidates[:12]
+    idx = 0
+    while idx < len(batch_candidates) and report['checked'] < 12 and time.monotonic() - start < 90:
+        wave_size = 1 if live_disabled else min(4, len(batch_candidates) - idx, 12 - report['checked'])
+        wave = batch_candidates[idx:idx + wave_size]
+        idx += len(wave)
+        for post in wave:
+            http.check()
+            collector.visit_post('content', post)
+
+        def _probe_live(post):
+            before = len(post['media'])
+            items, cur_statuses = [], set()
             if not live_disabled:
                 prev_checks = dict(post.get('source_checks', {}))
                 items = discover(post, http.fetch, http.check, collector.log,
@@ -61,31 +69,50 @@ def recover_posts(collector):
                                  recover_text=True, fast_stop=True)
                 cur_statuses = {r.get('status') for s, r in post.get('source_checks', {}).items()
                                 if r is not prev_checks.get(s) and isinstance(r, dict)}
-                if items or post.get('text') or (cur_statuses & {'found', 'no_media'}):
-                    live_dead_streak = 0
-                elif 'not_found' in cur_statuses and cur_statuses <= {'not_found', 'unavailable', 'restricted'}:
-                    live_dead_streak += 1
-                    if live_dead_streak >= 8:
-                        live_disabled = True
-                        collector.log('正文补取：现网接口连续 8 条失效，本批后续直接转查 Wayback 历史嵌入归档。')
-            fresh=blank_post(post['id'],post['username']);fresh['media']=items
-            if (not post.get('text') and not items and post.get('content_reason') != 'restricted'
-                    and archived_embeds is not None
-                    and (not getattr(collector, 'retry_policy', None) or collector.retry_policy.host_allowed('web.archive.org'))):
-                arch_text, arch_items = archived_embeds.discover_post(post, max_queries=5)
-                if arch_text:
-                    fresh['text'], fresh['text_source'] = arch_text, 'json'
-                if arch_items:
-                    fresh['media'] = list(fresh['media']) + arch_items
-            post=merge_post(post,fresh)
-            report['checked']+=1
-            report['text_recovered']+=int(bool(post.get('text')))
-            report['media_discovered']+=max(0,len(post['media'])-before)
-            post['public_text_checked_at']=now()
-        finally:
-            report['requests']=http.requests
-            if post.get('text') or recent_check(post):report['pending']=max(0,report['pending']-1)
-            collector.store.save_post(post)
-            collector.checkpoint('running')
-            collector.progress(stage='content',completed=report['checked'],total=total)
+            return post, before, items, cur_statuses
+
+        if len(wave) >= 2 and not live_disabled:
+            with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                probed = list(pool.map(_probe_live, wave))
+        else:
+            probed = [_probe_live(p) for p in wave]
+
+        saved_wave = []
+        for post, before, items, cur_statuses in probed:
+            try:
+                if not live_disabled:
+                    if items or post.get('text') or (cur_statuses & {'found', 'no_media'}):
+                        live_dead_streak = 0
+                    elif 'not_found' in cur_statuses and cur_statuses <= {'not_found', 'unavailable', 'restricted'}:
+                        live_dead_streak += 1
+                        if live_dead_streak >= 8:
+                            live_disabled = True
+                            collector.log('正文补取：现网接口连续 8 条失效，本批后续直接转查 Wayback 历史嵌入归档。')
+                fresh = blank_post(post['id'], post['username'])
+                fresh['media'] = items
+                if (not post.get('text') and not items and post.get('content_reason') != 'restricted'
+                        and archived_embeds is not None
+                        and (not getattr(collector, 'retry_policy', None) or collector.retry_policy.host_allowed('web.archive.org'))):
+                    arch_text, arch_items = archived_embeds.discover_post(post, max_queries=5)
+                    if arch_text:
+                        fresh['text'], fresh['text_source'] = arch_text, 'json'
+                    if arch_items:
+                        fresh['media'] = list(fresh['media']) + arch_items
+                post = merge_post(post, fresh)
+                report['checked'] += 1
+                report['text_recovered'] += int(bool(post.get('text')))
+                report['media_discovered'] += max(0, len(post['media']) - before)
+                post['public_text_checked_at'] = now()
+            finally:
+                report['requests'] = http.requests
+                if post.get('text') or recent_check(post):
+                    report['pending'] = max(0, report['pending'] - 1)
+                saved_wave.append(post)
+        if hasattr(collector.store, 'save_posts'):
+            collector.store.save_posts(saved_wave)
+        else:
+            for post in saved_wave:
+                collector.store.save_post(post)
+        collector.checkpoint('running')
+        collector.progress(stage='content', completed=report['checked'], total=total)
     collector.log(f"正文补取：检查 {report['checked']} 条，补回 {report['text_recovered']} 条正文，发现 {report['media_discovered']} 项媒体。")

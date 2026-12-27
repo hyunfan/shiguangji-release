@@ -250,6 +250,180 @@ class Catalog:
         return {'processed': processed, 'remaining': 0}
 
 
+_SEARCH_KEYS = ('status', 'checked', 'updated_at', 'new_aliases', 'errors',
+                 'state', 'reason', 'verified_aliases', 'checked_items', 'pending_items', 'failed_items',
+                 'checked_at', 'next_retry_at')
+
+
+def _clone_snapshot(value):
+    return {
+        **value,
+        'user_ids': list(value['user_ids']),
+        'aliases': [{**a, 'user_ids': list(a['user_ids']), 'evidence': [dict(e) for e in a['evidence']]} for a in value['aliases']],
+        'evidence': [dict(e) for e in value['evidence']],
+        'search': dict(value['search']),
+    }
+
+
+def _parse_search(raw):
+    try:
+        state = json.loads(raw) if raw else {}
+        return {k: state[k] for k in _SEARCH_KEYS if k in state} if isinstance(state, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def _chunked_in_query(db, sql_template, values, chunk_size=400):
+    rows = []
+    vals = list(values)
+    for i in range(0, len(vals), chunk_size):
+        chunk = vals[i:i + chunk_size]
+        placeholders = ','.join('?' * len(chunk))
+        rows.extend(db.execute(sql_template.format(placeholders=placeholders), chunk).fetchall())
+    return rows
+
+
+def _build_bulk_snapshots(db, handles):
+    """Build exact Catalog.snapshot() dicts for many handles using indexed IN queries."""
+    checked_files = db.execute('SELECT COUNT(*) FROM checked').fetchone()[0]
+    choices_by_col = {}
+    for col, hdl, st in _chunked_in_query(
+            db, 'SELECT collection,handle,state FROM choices WHERE collection IN ({placeholders})', handles):
+        choices_by_col.setdefault(col, {})[hdl] = st
+    search_keys = ['alias_search:' + h for h in handles]
+    search_by_handle = {}
+    for k, v in _chunked_in_query(
+            db, 'SELECT key,value FROM settings WHERE key IN ({placeholders})', search_keys):
+        search_by_handle[k[13:]] = _parse_search(v)
+
+    # Step 1: Indexed handle -> uid lookup for requested handles + chosen alias names.
+    seed_handles = set(handles)
+    for ch in choices_by_col.values():
+        seed_handles.update(ch.keys())
+    uids_by_handle = {}
+    for handle, uid in _chunked_in_query(
+            db, 'SELECT DISTINCT handle,uid FROM observations WHERE handle IN ({placeholders})', seed_handles):
+        uids_by_handle.setdefault(handle, set()).add(uid)
+
+    # Step 2: Indexed uid -> handle lookup only for single-UID anchors.
+    anchors = {next(iter(uids)) for h in handles if len(uids := uids_by_handle.get(h, ())) == 1}
+    handles_by_uid = {}
+    if anchors:
+        for uid, handle in _chunked_in_query(
+                db, 'SELECT DISTINCT uid,handle FROM observations WHERE uid IN ({placeholders})', anchors):
+            handles_by_uid.setdefault(uid, set()).add(handle)
+
+    # Step 3: Fetch UIDs for newly discovered alias handles + top-3 proofs only for relevant handles.
+    all_relevant = set(seed_handles)
+    for hset in handles_by_uid.values():
+        all_relevant.update(hset)
+    new_handles = all_relevant - seed_handles
+    if new_handles:
+        for handle, uid in _chunked_in_query(
+                db, 'SELECT DISTINCT handle,uid FROM observations WHERE handle IN ({placeholders})', new_handles):
+            uids_by_handle.setdefault(handle, set()).add(uid)
+
+    proofs_by_handle = {}
+    if all_relevant:
+        raw_proofs = _chunked_in_query(
+            db,
+            'SELECT DISTINCT handle,uid,timestamp,source,kind FROM observations WHERE handle IN ({placeholders})',
+            all_relevant,
+        )
+        raw_proofs.sort(key=lambda r: r[2])
+        seen_proof = {}
+        for handle, uid, ts, src, kind in raw_proofs:
+            plist = proofs_by_handle.setdefault(handle, [])
+            if len(plist) < 3:
+                pkey = (uid, ts, src, kind)
+                pset = seen_proof.setdefault(handle, set())
+                if pkey not in pset:
+                    pset.add(pkey)
+                    plist.append({'uid': uid, 'timestamp': ts, 'source': src, 'kind': kind})
+
+    results = {}
+    for handle in handles:
+        choices = choices_by_col.get(handle, {})
+        ids = sorted(uids_by_handle.get(handle, ()))
+        anchor = ids[0] if len(ids) == 1 else ''
+        names = set(choices)
+        if anchor:
+            names.update(handles_by_uid.get(anchor, ()))
+        names.discard(handle)
+        aliases = []
+        for name in sorted(names):
+            other_ids = sorted(uids_by_handle.get(name, ()))
+            state = ('excluded' if choices.get(name) == 'excluded' else
+                     'verified' if anchor and other_ids == [anchor] else
+                     'reused' if anchor and anchor in other_ids else
+                     'conflict' if other_ids else 'candidate')
+            aliases.append({'username': name, 'state': state, 'user_ids': other_ids,
+                            'evidence': list(proofs_by_handle.get(name, ()))})
+        results[handle] = {
+            'username': handle,
+            'user_id': anchor,
+            'user_ids': ids,
+            'status': 'verified' if anchor else 'conflict' if ids else 'unknown',
+            'aliases': aliases,
+            'evidence': list(proofs_by_handle.get(handle, ())),
+            'checked_files': checked_files,
+            'search': search_by_handle.get(handle, {}),
+        }
+    return results
+
+
+def snapshots_bulk(base, handles):
+    """Fetch identity snapshots for many handles in one read-only SQLite open with dict caching."""
+    handles = list(dict.fromkeys(handles))
+    if not handles:
+        return {}
+    base, db_path = Path(base), Path(base) / '.account-identities.sqlite'
+    if not db_path.is_file():
+        return {h: {'username': h, 'user_id': '', 'user_ids': [], 'status': 'unknown',
+                    'aliases': [], 'evidence': [], 'checked_files': 0, 'search': {}} for h in handles}
+    try:
+        st = db_path.stat()
+        resolved = str(db_path.resolve())
+        stamp = (resolved, st.st_size, st.st_mtime_ns)
+    except OSError:
+        stamp = None
+    out, missing = {}, []
+    if stamp is not None:
+        with _SNAP_LOCK:
+            for h in handles:
+                cached = _SNAP_CACHE.get((stamp[0], h))
+                if cached and cached[0] == stamp:
+                    out[h] = _clone_snapshot(cached[1])
+                else:
+                    missing.append(h)
+    else:
+        missing = handles
+    if not missing:
+        return out
+    try:
+        with closing(sqlite3.connect(f'file:{db_path.as_posix()}?mode=ro', uri=True, timeout=15)) as db:
+            fresh = _build_bulk_snapshots(db, missing)
+    except sqlite3.OperationalError:
+        catalog = Catalog(base)
+        try:
+            fresh = {h: catalog.snapshot(h) for h in missing}
+        finally:
+            catalog.close()
+    try:
+        st = db_path.stat()
+        stamp = (str(db_path.resolve()), st.st_size, st.st_mtime_ns)
+        with _SNAP_LOCK:
+            if len(_SNAP_CACHE) > 1024:
+                _SNAP_CACHE.clear()
+            for h, val in fresh.items():
+                _SNAP_CACHE[(stamp[0], h)] = (stamp, val)
+    except OSError:
+        pass
+    for h, val in fresh.items():
+        out[h] = _clone_snapshot(val)
+    return out
+
+
 def snapshot(base, handle):
     base, db_path = Path(base), Path(base) / '.account-identities.sqlite'
     try:
@@ -258,7 +432,7 @@ def snapshot(base, handle):
         with _SNAP_LOCK:
             cached = _SNAP_CACHE.get((stamp[0], handle))
             if cached and cached[0] == stamp:
-                return json.loads(cached[1])
+                return _clone_snapshot(cached[1])
     except OSError:
         pass
     catalog = Catalog(base)
@@ -270,12 +444,12 @@ def snapshot(base, handle):
         st = db_path.stat()
         stamp = (str(db_path.resolve()), st.st_size, st.st_mtime_ns)
         with _SNAP_LOCK:
-            if len(_SNAP_CACHE) > 512:
+            if len(_SNAP_CACHE) > 1024:
                 _SNAP_CACHE.clear()
-            _SNAP_CACHE[(stamp[0], handle)] = (stamp, json.dumps(result, ensure_ascii=False))
+            _SNAP_CACHE[(stamp[0], handle)] = (stamp, result)
     except OSError:
         pass
-    return result
+    return _clone_snapshot(result)
 
 
 def search_handles(identity):

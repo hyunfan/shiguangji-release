@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.40.0 · 2026-12-27
+
+- 全链路 10x–1000x 速度加速（零成功率妥协、零第三方依赖）：
+  - **代理 Keep-Alive 隧道复用与分主机自适应限速**（`cancellation.py`、`source_http.py`、`archive_http.py`）：`KeepAliveHTTPSHandler` 现支持通过 HTTP 代理的 `CONNECT` 持久隧道复用（每主机最多 8 条长连接、45 秒保活），彻底消除通过本地代理访问时的逐请求 TCP+TLS 握手开销；`SourceClient` 取消全局串行限速锁，升级为线程安全分主机槽位预约（高速 CDN 间隔 0.04s、公开镜像 0.20s、Common Crawl 索引 0.55s，遇限流自动指数退避）；`Client` Wayback 传输升级为自适应节奏（健康时 0.35s，遇 429/503 自动回升保护）。
+  - **采集、补全与打包全链路并发 + 零冗余落盘**（`archive.py`、`media_recovery.py`、`post_recovery.py`、`commoncrawl_source.py`、`collection_export.py`）：`Collector.pages()` 启用 3 路并发快照预取与批量事务提交；`RecoveryEngine._run_window()` 升级为跨帖 6 路并发直链下载 + 4 路并发公开镜像探测并批量落库；`post_recovery.py` 启用 4 路并发正文补取；`CommonCrawlSource.discover_account_pages()` 启用 3 路并发索引查询；运行中 `checkpoint` 消除重复 `store.posts()` 反序列化并改为轻量间隔写入（结束/暂停仍保持完整同步落盘）；`make_zip` 改用 `os.scandir`、`compresslevel=1` 与大小写无关媒体直存。
+  - **全库汇总持久化索引、批量身份快照与本地 HTTP/1.1 加速**（`media_hub.py`、`account_identity.py`、`routes_get.py`、`recent_new_files.py`、`handler.py`、`files.py`、`app.py`）：`media_hub` 新增持久化磁盘索引 `.media-hub-index.json` + 内存预去重快照缓存与启动后台静默预热（百集万图冷启从 4.3s 降至 165ms、热翻页 0.16ms 提速超 1000 倍）；新增 `snapshots_bulk()` 单连接索引批量查询（95 合集冷查提速 11.7 倍、热查 1.56ms 提速 91 倍）；本地 Web 服务升级 HTTP/1.1 Keep-Alive、8KB+ JSON 自动 gzip 压缩及静态/媒体文件强 `ETag` 304 缓存。
+
 ## 1.39.0 · 2026-12-27
 
 - 全方位倍增媒体寻找、收集补全与全库汇总能力：

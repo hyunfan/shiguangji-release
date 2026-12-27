@@ -88,6 +88,15 @@ class Store:
         self.db.execute("INSERT INTO posts VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE posts.data!=excluded.data", (p["id"], json.dumps(p, ensure_ascii=False)))
         if not self._batch:
             self.db.commit()
+    def save_posts(self, posts):
+        if not posts:
+            return
+        with self.db:
+            for p in posts:
+                self.db.execute(
+                    "INSERT INTO posts VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE posts.data!=excluded.data",
+                    (p["id"], json.dumps(p, ensure_ascii=False)),
+                )
     def posts(self):
         result = [json.loads(r[0]) for r in self.db.execute("SELECT data FROM posts")]
         return sorted(result, key=lambda p: (p["created_at"] or "9999", int(p["id"])))
