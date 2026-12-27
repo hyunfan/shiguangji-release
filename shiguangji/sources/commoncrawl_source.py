@@ -10,6 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import threading
 import time
 from datetime import datetime
 from urllib.parse import urlencode, urlsplit
@@ -193,6 +194,7 @@ class CommonCrawlSource:
         self.max_indexes = max(1, min(int(max_indexes), 12))
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self._collections, self._queries, self.last_scope = None, {}, []
+        self._cache_lock = threading.RLock()
 
     def _read(self, url, limit, headers=None):
         self.check()
@@ -319,9 +321,10 @@ class CommonCrawlSource:
         self._update_plan(item)
 
     def _cache_query(self, url, rows):
-        self._queries[url] = rows
-        if len(self._queries) > 256:
-            del self._queries[next(iter(self._queries))]
+        with self._cache_lock:
+            self._queries[url] = rows
+            if len(self._queries) > 256:
+                del self._queries[next(iter(self._queries))]
         return url, rows
 
     def _query(self, index, pattern, match):
@@ -329,8 +332,9 @@ class CommonCrawlSource:
             "url": pattern, "matchType": match, "output": "json", "filter": "status:200",
             "fl": "url,timestamp,status,mime,filename,offset,length", "limit": RESULTS_PER_INDEX,
         })
-        if url in self._queries:
-            return url, self._queries[url]
+        with self._cache_lock:
+            if url in self._queries:
+                return url, self._queries[url]
         try:
             raw, metadata = self._read(url, INDEX_LIMIT)
         except Exception as error:

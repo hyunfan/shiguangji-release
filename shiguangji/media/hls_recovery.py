@@ -171,7 +171,7 @@ class _SegmentCache:
         with self.lock:
             self.ledger[key] = {'sha256': hashlib.sha256(data).hexdigest(), 'source_url': actual}
             self._dirty += 1
-            if not defer_flush or self._dirty >= 8:
+            if not defer_flush:
                 atomic_write_text(self.ledger_path, json.dumps(self.ledger), sync=False)
                 self.collector.setting('hls_segments', str(int(self.collector.setting('hls_segments') or 0) + self._dirty))
                 self._dirty = 0
@@ -312,6 +312,8 @@ def _write_tracks(collector, cache, url, stamp, playlist, cap):
                                 atomic_write_bytes(cache.folder / name, data, sync=False)
                                 lines.extend([f'#EXTINF:{duration},', name])
                             collector.log(f'HLS 已读取分片 {min(start + len(chunk), len(segments))}/{len(segments)}')
+                            if cache._dirty >= 8:
+                                cache.flush()
                     else:
                         for index, (segment, duration) in enumerate(segments):
                             collector.client.check()

@@ -26,13 +26,14 @@ def _close_quiet(conn):
 class _PooledResponse:
     def __init__(self, resp, pool, key, conn):
         self._resp, self._pool, self._key, self._conn, self._done = resp, pool, key, conn, False
+        self._eof = (not getattr(resp, 'chunked', False)) and getattr(resp, 'length', None) == 0
         self.headers, self.status, self.reason = resp.headers, resp.status, resp.reason
 
     def _release(self):
         if self._done:
             return
         self._done = True
-        if not self._resp.will_close and self._resp.isclosed():
+        if self._eof and not self._resp.will_close and self._resp.isclosed():
             self._pool._put(self._key, self._conn)
         else:
             _close_quiet(self._conn)
@@ -40,17 +41,23 @@ class _PooledResponse:
     def read(self, amt=None):
         data = self._resp.read(amt)
         if not data or amt is None:
+            self._eof = True
             self._release()
         return data
 
     def read1(self, amt=-1):
         data = getattr(self._resp, 'read1', self._resp.read)(amt)
         if not data:
+            self._eof = True
             self._release()
         return data
 
     def close(self):
         try:
+            if not self._eof:
+                remaining = getattr(self._resp, 'length', None)
+                if (not getattr(self._resp, 'chunked', False)) and remaining == 0:
+                    self._eof = True
             self._resp.close()
         finally:
             self._release()

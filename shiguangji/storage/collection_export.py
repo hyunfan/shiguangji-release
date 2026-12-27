@@ -265,23 +265,27 @@ def _make_zip_locked(folder):
         files = _iter_files_fast(folder)
     target = folder.parent / (folder.name + "-合集.zip")
     temp = target.with_suffix(".zip.part")
-    with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as z:
-        for relative, path, _ in files:
-            if relative.startswith('.hls-cache/') or (relative.startswith('posts/') and relative not in generation['files']):
-                continue
-            if path.name not in {'summary.json', '.network-retry.json'} and path.suffix.lower() not in {".part", ".tmp", ".sqlite", ".bak", ".lock"}:
-                if relative.startswith('raw/') and path.name.endswith('.txt.gz'):
-                    logical = path.with_suffix('')
-                    if logical.exists():
-                        continue
-                    info = zipfile.ZipInfo(folder.name + '/' + logical.relative_to(folder).as_posix())
-                    info.compress_type = zipfile.ZIP_DEFLATED
-                    with open_stored(logical) as reader, z.open(info, 'w', force_zip64=True) as writer:
-                        shutil.copyfileobj(reader, writer, 1024 * 1024)
+    try:
+        with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as z:
+            for relative, path, _ in files:
+                if relative.startswith('.hls-cache/') or (relative.startswith('posts/') and relative not in generation['files']):
                     continue
-                compression = zipfile.ZIP_STORED if path.suffix.lower() in _STORED_MEDIA_SUFFIXES else zipfile.ZIP_DEFLATED
-                z.write(path, arcname=folder.name + "/" + relative, compress_type=compression)
-    replace_file(temp, target)
+                if path.name not in {'summary.json', '.network-retry.json'} and path.suffix.lower() not in {".part", ".tmp", ".sqlite", ".bak", ".lock"}:
+                    if relative.startswith('raw/') and path.name.endswith('.txt.gz'):
+                        logical = path.with_suffix('')
+                        if logical.exists():
+                            continue
+                        info = zipfile.ZipInfo(folder.name + '/' + logical.relative_to(folder).as_posix())
+                        info.compress_type = zipfile.ZIP_DEFLATED
+                        with open_stored(logical) as reader, z.open(info, 'w', force_zip64=True) as writer:
+                            shutil.copyfileobj(reader, writer, 1024 * 1024)
+                        continue
+                    compression = zipfile.ZIP_STORED if path.suffix.lower() in _STORED_MEDIA_SUFFIXES else zipfile.ZIP_DEFLATED
+                    z.write(path, arcname=folder.name + "/" + relative, compress_type=compression)
+        replace_file(temp, target)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
     write_json(target.with_suffix(".zip.json"), {
         "manifest_sha256": manifest_sha,
         "zip_bytes": target.stat().st_size, "zip_mtime_ns": target.stat().st_mtime_ns,

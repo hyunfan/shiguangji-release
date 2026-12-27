@@ -136,6 +136,37 @@ def _dedupe_feed(entries):
     return out
 
 
+def dedupe_new_files(handle, items):
+    """Clean and collapse paired video covers & duplicate files for a single account."""
+    cleaned = [c for it in (items or ()) if (c := _clean_item(handle, it))]
+    return _dedupe_feed(cleaned)
+
+
+def invalidate_recent_new_files(base=None):
+    """Clear cached counts and saved-media snapshots after collection deletion or changes."""
+    with _lock:
+        if base is None:
+            _cache.clear()
+            _saved_cache.clear()
+            _count_cache.clear()
+            return
+        targets = {str(Path(base))}
+        try:
+            targets.add(str(Path(base).resolve()))
+        except OSError:
+            pass
+        for key in list(_count_cache):
+            if key in targets:
+                _count_cache.pop(key, None)
+        for key in list(_saved_cache):
+            if key[0] in targets:
+                _saved_cache.pop(key, None)
+        journal_targets = {str(Path(t) / JOURNAL_NAME) for t in targets}
+        for key in list(_cache):
+            if key in journal_targets:
+                _cache.pop(key, None)
+
+
 def _merged_existing(base, *, live_handle='', live_items=()):
     base = Path(base)
     live = [c for it in (live_items or ()) if (c := _clean_item(live_handle, it))] if live_handle else []

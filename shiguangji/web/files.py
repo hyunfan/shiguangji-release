@@ -73,6 +73,7 @@ def send_file(h, path, attachment="", mime=None):
         while remaining > 0:
             chunk = f.read(min(CHUNK, remaining))
             if not chunk:
+                h.close_connection = True
                 break
             h.wfile.write(chunk)
             remaining -= len(chunk)

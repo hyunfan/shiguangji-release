@@ -607,7 +607,7 @@ class RecoveryEngine:
             self.c.log(f"多源并发直链补全 {prepared[0][0]}–{prepared[-1][0]}/{total_posts}（本窗 {len(prepared)} 帖）")
             def _direct_post(entry):
                 number, p, active = entry
-                post_attempted, unresolved = {}, []
+                post_attempted, unresolved, hls_pending = {}, [], []
                 for m in active:
                     self.http.check()
                     if self._reuse_sibling_video(p, m):
@@ -616,8 +616,8 @@ class RecoveryEngine:
                         self.stats['checked'] += 1
                     m['recovery_error_kind'] = ''
                     if m['kind'] == 'hls':
-                        if not self.hls(p, m, post_attempted, allow_wayback=False):
-                            unresolved.append(m)
+                        # Keep HLS recovery on the main thread (SQLite hls_segments counter & shared .hls-cache safety).
+                        hls_pending.append(m)
                         continue
                     candidates = [(u, p['url']) for u in image_variants(m) if not m.get('reference_only') or ((it := media_item(u)) and related(m, it))]
                     if m.get('recovered_video_url'):
@@ -625,37 +625,52 @@ class RecoveryEngine:
                     candidates += self.local_candidates.get(m['key'], [])
                     if not self.direct(p, m, candidates, post_attempted):
                         unresolved.append(m)
-                return number, p, unresolved, post_attempted
-            with ThreadPoolExecutor(max_workers=min(6, len(prepared))) as pool:
-                direct_results = list(pool.map(_direct_post, prepared))
-            dirty_posts = [p for _, p, _, _ in direct_results]
-            if hasattr(self.c.store, 'save_posts'):
-                self.c.store.save_posts(dirty_posts)
-            else:
-                for p in dirty_posts:
+                return number, p, unresolved, hls_pending, post_attempted
+            try:
+                with ThreadPoolExecutor(max_workers=min(6, len(prepared))) as pool:
+                    direct_results = list(pool.map(_direct_post, prepared))
+            finally:
+                dirty_posts = [p for _, p, _ in prepared]
+                if hasattr(self.c.store, 'save_posts'):
+                    self.c.store.save_posts(dirty_posts)
+                else:
+                    for p in dirty_posts:
+                        self.c.store.save_post(p)
+            for number, p, unresolved, hls_pending, post_attempted in direct_results:
+                if hls_pending:
+                    for m in hls_pending:
+                        self.http.check()
+                        if not self.hls(p, m, post_attempted, allow_wayback=False):
+                            unresolved.append(m)
                     self.c.store.save_post(p)
-            self.c.checkpoint('running')
-            for number, p, unresolved, post_attempted in direct_results:
                 if not unresolved:
                     self.c.progress(completed=number, total=total_posts)
                 else:
                     after_direct.append((number, p, unresolved, post_attempted))
+            self.c.checkpoint('running')
         else:
             for number, p, active in prepared:
                 self.c.log(f"多源恢复 {number}/{total_posts} · #{p['id']}")
                 unresolved, post_attempted = [], {}
                 direct_batch = [m for m in active if m['kind'] == 'image' and not m.get('reference_only')]
-                if len(direct_batch) >= 2 and len(direct_batch) == len(active):
+                if (len(direct_batch) >= 2 and len(direct_batch) == len(active)
+                        and len({m['key'] for m in direct_batch}) == len(direct_batch)):
                     def _direct_img(item):
                         self.http.check()
                         item['recovery_error_kind'] = ''
+                        local_attempted = dict(post_attempted)
                         cands = [(u, p['url']) for u in image_variants(item)] + self.local_candidates.get(item['key'], [])
-                        ok = self.direct(p, item, cands, post_attempted)
-                        return item, ok
+                        ok = self.direct(p, item, cands, local_attempted)
+                        return item, ok, local_attempted
                     self.stats['checked'] += len(direct_batch)
-                    with ThreadPoolExecutor(max_workers=min(4, len(direct_batch))) as pool:
-                        results = list(pool.map(_direct_img, direct_batch))
-                    for item, ok in results:
+                    try:
+                        with ThreadPoolExecutor(max_workers=min(4, len(direct_batch))) as pool:
+                            results = list(pool.map(_direct_img, direct_batch))
+                    except BaseException:
+                        self.c.store.save_post(p)
+                        raise
+                    for item, ok, local_attempted in results:
+                        post_attempted.update(local_attempted)
                         if not ok:
                             unresolved.append(item)
                         self.checkpoint_media(p, item, ok)
@@ -729,11 +744,17 @@ class RecoveryEngine:
         if can_cross_parallel and len(after_direct) >= 2:
             for w_start in range(0, len(after_direct), 4):
                 wave = after_direct[w_start:w_start + 4]
-                with ThreadPoolExecutor(max_workers=min(4, len(wave))) as pool:
-                    wave_res = list(pool.map(_resolve_public, wave))
-                dirty = []
+                try:
+                    with ThreadPoolExecutor(max_workers=min(4, len(wave))) as pool:
+                        wave_res = list(pool.map(_resolve_public, wave))
+                finally:
+                    wave_posts = [entry[1] for entry in wave]
+                    if wave_posts and hasattr(self.c.store, 'save_posts'):
+                        self.c.store.save_posts(wave_posts)
+                    elif wave_posts:
+                        for wp in wave_posts:
+                            self.c.store.save_post(wp)
                 for number, p, still_deep, post_attempted, ran_live, meta in wave_res:
-                    dirty.append(p)
                     if ran_live and meta is not None:
                         has_disc, statuses = meta
                         if has_disc or statuses & {'found', 'no_media'}:
@@ -747,11 +768,6 @@ class RecoveryEngine:
                         deep_queue.append((number, p, still_deep, post_attempted))
                     else:
                         self.c.progress(completed=number, total=total_posts)
-                if dirty and hasattr(self.c.store, 'save_posts'):
-                    self.c.store.save_posts(dirty)
-                elif dirty:
-                    for p in dirty:
-                        self.c.store.save_post(p)
                 self.c.checkpoint('running')
         else:
             for entry in after_direct:

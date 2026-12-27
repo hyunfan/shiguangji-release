@@ -1,5 +1,25 @@
 # 更新记录
 
+## 1.43.0 · 2026-12-28
+
+- 全面排查并修复并发采集、HTTP 长连接、Instagram 兜底、网盘备份、打包导出及前端交互中的 14 项隐患：
+  - **消除多线程跨线程访问 SQLite 崩溃与并发丢数据隐患**（`hls_recovery.py`、`media_recovery.py`、`archive.py`、`post_recovery.py`、`commoncrawl_source.py`）：
+    - HLS 4 路并发分片下载期间不再在子线程写入 SQLite `settings` 表，改由主线程每批安全刷盘；
+    - 多源恢复快路径不再在子线程执行 `self.hls(...)`，改为汇总后在主线程串行合并，避免跨线程 SQLite 崩溃及 `.hls-cache` / 候选列表竞态；
+    - 并行下载图片（`archive.py`、`media_recovery.py`）与并发补取正文（`post_recovery.py`）增加异常收尾落库（`try ... finally` / `except BaseException`），即使中途触发批次上限、磁盘不足或用户暂停，本批已成功保存的文件与正文也不再丢失；
+    - 为 `Collector.log()` 增加线程锁防止 Windows 并发写 `run-log.jsonl` 竞态，为 `CommonCrawlSource._queries` 缓存补齐并发锁，并修正 `Collector.pages()` 并发预取在用户暂停时误报 `DeferredRequest` 而非 `Cancelled` 的问题。
+  - **修复 Keep-Alive 脏连接复用与 Instagram 现网直链兜底失效**（`cancellation.py`、`source_http.py`、`instagram_archive.py`）：
+    - `KeepAliveHTTPSHandler` 仅在响应体真正读至 EOF 后才将连接归还空闲池，提前关闭或中断的响应直接关闭底层连接，彻底杜绝后续请求收到错位 HTTP 响应流；
+    - 为 `SourceClient` 增设 `allow_instagram` 通道并复用单实例，修复 Instagram 多源开启时 `live_cdn` 直链下载被主机白名单拦截失效且将 `not_indexed` 误覆盖为 `network` 错误的缺陷。
+  - **加固任务队列锁、网盘空间校验、子进程回收与导出清理**（`task_service.py`、`cloud_backup.py`、`collection_export.py`、`recent_new_files.py`、`collection_delete.py`、`routes_get.py`、`files.py`）：
+    - `StorageLow` / 备份失败暂停队列时补齐互斥锁与 `OSError` 兜底，避免磁盘满时反将暂停状态误判为失败；
+    - `cloud_backup.copy_verified` 改为校验**目标网盘目录**剩余空间而非源目录，`CloudBackup.execute` 超时回收子进程增加 `kill()` 兜底避免泄露持锁进程；
+    - `make_zip` 异常时自动清理 `.zip.part` 临时大文件；删除合集时同步清除「✦ 新增文件」角标缓存；单账号 `/api/download-new-files` 与弹窗一致折叠已配对视频封面和重复文件；静态/媒体文件流读取提前结束时主动关闭 HTTP/1.1 长连接防止流错位。
+  - **修复前端重复图灯箱无响应、定位帖子被筛选遮挡与弹窗切页竞态**（`gallery.js`、`app-collection.js`）：
+    - `gallery.js` 为跨帖去重后的图片维护别名映射表，点击时间线或翻页边界上的重复图片也能正常打开灯箱；
+    - 从「媒体汇总中心」或「✦ 新增文件」点击“定位到帖子”时自动切回时间线并重置类型/月份筛选，不再被原筛选条件遮挡；
+    - 「✦ 新增文件 ↔ 最近落盘媒体」快速切换增加请求序号防乱序覆盖，加载中自动隐藏旧下载按钮与旧博主下拉框。
+
 ## 1.42.0 · 2026-12-28
 
 - 修复 1.39–1.41 版本完整采集模式必现「任务异常：no such column: checked_at」导致任务失败的严重缺陷并全面加固稳定性：

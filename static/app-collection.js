@@ -152,8 +152,12 @@
     if ($('new-files-dialog').open) $('new-files-dialog').close();
     if ($('media-hub-dialog').open) $('media-hub-dialog').close();
     if (handle && state.selected !== handle) await select(handle);
-    const search = $('search');
-    if (search && targetId) {
+    const typeFilter = $('type-filter'), monthFilter = $('month-filter'), search = $('search');
+    if (typeFilter && typeFilter.value !== 'all') typeFilter.value = 'all';
+    if (monthFilter && monthFilter.value !== 'all') monthFilter.value = 'all';
+    if (targetId && typeof Gallery !== 'undefined' && typeof Gallery.setViewMode === 'function') {
+      Gallery.setViewMode('timeline', targetId);
+    } else if (search && targetId) {
       search.value = targetId;
       triggerControlEvent(search, 'input');
     }
@@ -309,22 +313,28 @@
     const valid = (Array.isArray(items) ? items : []).filter(it => it && safeMediaUrl(handle, it.path))
       .map(it => ({...it, handle}));
     if (!handle || !valid.length) return;
+    state.newFilesSeq = (state.newFilesSeq || 0) + 1;
     state.newFilesModal = {mode: 'single', handle, items: valid, total: Math.max(valid.length, Number(total) || 0), filter: 'all', account: 'all', accounts: []};
     renderNewFiles();
     $('new-files-dialog').showModal();
   }
   async function loadNewFilesFeed(mode) {
+    const seq = (state.newFilesSeq = (state.newFilesSeq || 0) + 1);
+    state.newFilesModal = null;
     const endpoint = mode === 'saved' ? '/api/recent-saved-media' : '/api/recent-new-files';
     $('new-files-title').textContent = mode === 'saved' ? '最近落盘媒体' : '最近新增文件';
     $('new-files-summary').textContent = '正在读取…';
     $('new-files-grid').replaceChildren();
     $('new-files-empty').hidden = true;
+    $('new-files-download-zip').hidden = true;
+    $('new-files-account-filter').hidden = true;
     $('new-files-mode-bar').hidden = !state.supportsRecentSaved;
     $('new-files-mode-recent').classList.toggle('active', mode === 'recent');
     $('new-files-mode-saved').classList.toggle('active', mode === 'saved');
     if (!$('new-files-dialog').open) $('new-files-dialog').showModal();
     try {
       const data = await api(endpoint);
+      if (seq !== state.newFilesSeq) return;
       const raw = Array.isArray(data?.items) ? data.items : [];
       const valid = raw.filter(it => it && it.handle && safeMediaUrl(it.handle, it.path));
       const counts = new Map();
@@ -333,6 +343,7 @@
       state.newFilesModal = {mode, handle: '', items: valid, total: Math.max(valid.length, Number(data?.total) || 0), filter: 'all', account: 'all', accounts};
       renderNewFiles();
     } catch (e) {
+      if (seq !== state.newFilesSeq) return;
       $('new-files-summary').textContent = '读取媒体清单失败：' + e.message;
     }
   }

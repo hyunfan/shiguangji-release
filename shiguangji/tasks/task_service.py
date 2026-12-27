@@ -209,7 +209,11 @@ class TaskService(QueueCoordinator, BatchRunner, ResultFinalizer):
             if self.on_backup:
                 self.on_backup()
         except Exception as error:
-            self.task_queue().pause('backup_failed')
+            with self.lock:
+                try:
+                    self.task_queue().pause('backup_failed')
+                except OSError:
+                    self.task_queue().data.update(state='paused', reason='backup_failed')
             self.progress(backup={'state': 'failed', 'error': str(error)[:300]},
                           message='本轮归档仍已保存，但备份未完成，已暂停后续队列：' + str(error)[:300])
         finally:
@@ -278,7 +282,11 @@ class TaskService(QueueCoordinator, BatchRunner, ResultFinalizer):
                 message += ' ZIP 按需生成，需要下载时点击“生成下载包”。'
             self.progress(status=status, stage="done", message=message)
         except StorageLow as error:
-            self.task_queue().pause('storage_low')
+            with self.lock:
+                try:
+                    self.task_queue().pause('storage_low')
+                except OSError:
+                    self.task_queue().data.update(state='paused', reason='storage_low')
             stop_info = {'stop_code': 'storage_low', 'stop_reason': str(error)}
             self.progress(status='paused', stage='done', batch={**self.job.get('batch', {}), **stop_info},
                           automatic={**self.job.get('automatic', {}), **stop_info}, task_summary={}, message=str(error))

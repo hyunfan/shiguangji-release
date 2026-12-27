@@ -61,6 +61,7 @@ class Collector:
         self.handle, self.options = handle, options or {}
         self.budget = RunBudget(self.options.get('max_minutes', 10), self.options.get('max_requests', 200))
         self.progress_callback, self.stop = progress, stop or threading.Event()
+        self._log_lock = threading.RLock()
         self.client = client or Client(self.stop, self.log, self.options.get("proxy", ""), budget=self.budget)
         with collection_lock(Path(base) / handle):
             self.store = Store(Path(base) / handle, handle)
@@ -147,14 +148,15 @@ class Collector:
         self.setting('batch_cursor_' + phase, post['id'])
 
     def log(self, message):
-        try:
-            rotate_log(self.folder / 'run-log.jsonl')
-            with (self.folder / "run-log.jsonl").open("a", encoding="utf-8") as log:
-                log.write(json.dumps({"time": now(), "text": message}, ensure_ascii=False) + "\n")
-        except OSError as error:
-            if not temporary_lock(error):
-                raise
-            self.run_info['log_entries_ui_only'] = self.run_info.get('log_entries_ui_only', 0) + 1
+        with self._log_lock:
+            try:
+                rotate_log(self.folder / 'run-log.jsonl')
+                with (self.folder / "run-log.jsonl").open("a", encoding="utf-8") as log:
+                    log.write(json.dumps({"time": now(), "text": message}, ensure_ascii=False) + "\n")
+            except OSError as error:
+                if not temporary_lock(error):
+                    raise
+                self.run_info['log_entries_ui_only'] = self.run_info.get('log_entries_ui_only', 0) + 1
         self.progress(message=message)
 
     def issue(self, stage, source, error):
@@ -453,7 +455,9 @@ class Collector:
                     self.log(f"并发读取快照 {to_fetch[0][0]}–{to_fetch[-1][0]}/{len(rows)} · {to_fetch[0][1]['timestamp'][:8]}")
                     def _fetch_one(pair):
                         num, row = pair
-                        if self.stop.is_set() or not self.retry_policy.host_allowed("web.archive.org"):
+                        if self.stop.is_set():
+                            return num, row, None, Cancelled()
+                        if not self.retry_policy.host_allowed("web.archive.org"):
                             return num, row, None, DeferredRequest(time.time() + 60)
                         try:
                             return num, row, self.client.text(replay(row["timestamp"], row["original"])), None
@@ -598,8 +602,11 @@ class Collector:
                     if not self.retry_policy.host_allowed("web.archive.org"):
                         return
                     self.download_media_item(p, item, saved, failed_cache, max_bytes, cdx_cache, failed_videos, cache_lock=cache_lock)
-                with ThreadPoolExecutor(max_workers=min(3, len(to_download))) as pool:
-                    list(pool.map(_dl_one, to_download))
+                try:
+                    with ThreadPoolExecutor(max_workers=min(3, len(to_download))) as pool:
+                        list(pool.map(_dl_one, to_download))
+                finally:
+                    self.store.save_post(p)
             else:
                 for m in to_download:
                     self.client.check()

@@ -632,3 +632,17 @@ test('video filters hide non-video photos in timeline, media wall and lightbox, 
   assert.match(tiles[1].textContent,/×2/);
   assert.equal(find(tiles[1],'img').src,'media/p3_orig.jpg');
 });
+
+test('clicking a cross-post duplicate photo in timeline still opens lightbox via alias map',()=>{
+  const g=createGallery(),data=manifest('alice',2);
+  const dupHash='d'.repeat(64);
+  data.posts[0].media=[{kind:'image',status:'saved',path:'media/p_first.jpg',bytes:1000,sha256:dupHash,key:'pbs.twimg.com/media/SameA.jpg'}];
+  data.posts[1].media=[{kind:'image',status:'saved',path:'media/p_second.jpg',bytes:1000,sha256:dupHash,key:'pbs.twimg.com/media/SameB.jpg'}];
+  g.show(data);
+  const cards=articles(g);
+  assert.equal(cards.length,2);
+  // Click the second post's duplicate photo button — its key was folded into post 0's canonical lightbox entry
+  find(cards[1],'button').fire('click');
+  assert.equal(g.get('lightbox').open,true);
+  assert.equal(g.get('image-count').textContent,'1 / 1');
+});

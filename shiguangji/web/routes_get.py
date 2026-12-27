@@ -16,7 +16,7 @@ from shiguangji.platforms.platform_accounts import account_info, collection_key 
 from shiguangji.storage.collection_export import zip_is_current
 from shiguangji.storage.collection_reader import post_page, read_document, read_summary
 from shiguangji.storage.media_hub import build_media_hub_zip, query_media_hub
-from shiguangji.storage.recent_new_files import read_recent_new_files, read_recent_saved_media, recent_new_files_count
+from shiguangji.storage.recent_new_files import dedupe_new_files, read_recent_new_files, read_recent_saved_media, recent_new_files_count
 from shiguangji.storage.storage_policy import settings as storage_settings
 from shiguangji.system.reliability import settings as reliability_settings
 from shiguangji.tasks.task_status import collection_summary
@@ -116,7 +116,7 @@ def download_new_files(h, env, path):
                 if not target.is_file():
                     return h.json({'error': '未找到该合集。'}, 404)
                 raw_items = list((read_summary(target.parent).get('last_run') or {}).get('new_media_files') or ())
-        entries = [(handle, it) for it in raw_items]
+        entries = [(it['handle'], it) for it in dedupe_new_files(handle, raw_items)]
         zip_name = f'{handle}-new-files.zip'
     if account_filter != 'all':
         wanted_acct = username(account_filter)

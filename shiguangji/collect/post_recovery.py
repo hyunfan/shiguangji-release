@@ -72,8 +72,16 @@ def recover_posts(collector):
             return post, before, items, cur_statuses
 
         if len(wave) >= 2 and not live_disabled:
-            with ThreadPoolExecutor(max_workers=len(wave)) as pool:
-                probed = list(pool.map(_probe_live, wave))
+            try:
+                with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                    probed = list(pool.map(_probe_live, wave))
+            except BaseException:
+                if hasattr(collector.store, 'save_posts'):
+                    collector.store.save_posts(wave)
+                else:
+                    for post in wave:
+                        collector.store.save_post(post)
+                raise
         else:
             probed = [_probe_live(p) for p in wave]
 

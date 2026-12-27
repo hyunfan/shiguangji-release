@@ -162,6 +162,11 @@ class InstagramCollector:
                 if p['id'] == cursor[0]:
                     posts = posts[i + 1:] + posts[:i + 1]
                     break
+        live = None
+        if self.options.get('multi_source'):
+            from shiguangji.sources.source_http import SourceClient
+            live = SourceClient(self.stop, self.log, self.options.get('proxy', ''), budget=self.budget, allow_instagram=True)
+            live.retry_policy = self.retry_policy
         for index, p in enumerate(posts, 1):
             self.progress(stage='media', completed=index - 1, total=len(posts))
             for m in p['media']:
@@ -217,11 +222,9 @@ class InstagramCollector:
                             break
                         except ArchiveError as e:
                             failures.append(failure_kind(e))
-                    if m['status'] != 'saved' and self.options.get('multi_source'):
-                        from shiguangji.sources.source_http import SourceClient
-                        live = SourceClient(self.stop, self.log, self.options.get('proxy', ''), budget=self.budget)
-                        live.retry_policy = self.retry_policy
-                        for url in m['urls'][:3]:
+                    if m['status'] != 'saved' and live is not None:
+                        for raw_url in m['urls'][:3]:
+                            url = 'https://' + raw_url[7:] if raw_url.startswith('http://') else raw_url
                             if not media_item(url, m['kind']):
                                 continue
                             try:
@@ -231,7 +234,8 @@ class InstagramCollector:
                                 self.budget.saved(m['path'])
                                 break
                             except ArchiveError as e:
-                                failures.append(failure_kind(e))
+                                if getattr(e, 'request_sent', True):
+                                    failures.append(failure_kind(e))
                     if m['status'] != 'saved':
                         network = any(x != 'not_found' for x in failures)
                         m.update(status='missing', error_kind='network' if network or truncated else 'not_indexed', checked_at=now(),

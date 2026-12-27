@@ -7,7 +7,7 @@
   const checkLabels = {saved: '已恢复', found: '找到媒体线索', not_found: '本次未找到', no_media: '未提供媒体', failed: '请求或读取失败', unavailable: '暂不可用', rate_limited: '请求受限', restricted: '存在访问限制', unsupported: '暂不支持', mismatch: '帖子身份不匹配', pending: '等待检查', unknown: '未确认'};
   let data = null, prefix = '', shown = 40, signature = '', remote = null, remoteTotal = 0, pageSequence = 0, pageBusy = false;
   const cards = new Map(), headings = new Map(), filterIds = ['search', 'type-filter', 'month-filter', 'sort'];
-  let restore = null, images = [], imageKey = '', imageVersion = '', viewMode = 'timeline', preWallFilter = null;
+  let restore = null, images = [], imageKeyAlias = new Map(), imageKey = '', imageVersion = '', viewMode = 'timeline', preWallFilter = null;
   try { if (localStorage.getItem('wayback-view-mode') === 'wall') viewMode = 'wall'; } catch {}
   const node = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
   const detailsBox = (cls, summary, ...items) => { const d = node('details', cls); d.append(node('summary', '', summary), ...items.filter(Boolean)); return d; };
@@ -190,6 +190,7 @@
       if (existingIdx >= 0) {
         const cur = kept[existingIdx];
         cur.dupCount = (cur.dupCount || 1) + 1;
+        cur.aliases.push(mediaKey(entry.post, m));
         // Prefer larger/higher-resolution file if same assetKey/imageStem had different bytes.
         if (Number(m.bytes || 0) > Number(cur.variants[0].bytes || 0)) {
           const poster = entry.variants.poster || cur.variants.poster;
@@ -201,7 +202,7 @@
         continue;
       }
       const idx = kept.length;
-      kept.push({...entry, dupCount: 1});
+      kept.push({...entry, dupCount: 1, aliases: [mediaKey(entry.post, m)]});
       for (const k of keys) indexByKey.set(k, idx);
     }
     return kept;
@@ -279,6 +280,7 @@
     return error;
   }
   function updateImage(replace = true) {
+    if (imageKeyAlias.has(imageKey)) imageKey = imageKeyAlias.get(imageKey);
     const index = images.findIndex(item => item.key === imageKey);
     if (index < 0) { $('lightbox').close(); imageKey = ''; return; }
     const item = images[index];
@@ -293,7 +295,7 @@
     mediaError(img, content, 'image'); content.append(img); img.src = localPath(item.media.path);
     $('image-download').replaceChildren(downloadLink(item.media, 'secondary small'));
   }
-  const openImage = key => { imageKey = key; updateImage(); if (imageKey && !$('lightbox').open) $('lightbox').showModal(); };
+  const openImage = key => { imageKey = imageKeyAlias.get(key) || key; updateImage(); if (imageKey && !$('lightbox').open) $('lightbox').showModal(); };
   const stepImage = delta => { const i = images.findIndex(x => x.key === imageKey), n = i + delta; if (i >= 0 && n >= 0 && n < images.length) { imageKey = images[n].key; updateImage(); } };
   function card(p, mediaMode = 'all') {
     const article = node('article', 'post'), head = node('div', 'post-header');
@@ -425,7 +427,12 @@
       .sort((a, b) => { if (!a.created_at && b.created_at) return 1; if (a.created_at && !b.created_at) return -1; const d = (a.created_at || '').localeCompare(b.created_at || '') || (BigInt(a.id) > BigInt(b.id) ? 1 : BigInt(a.id) < BigInt(b.id) ? -1 : 0); return asc ? d : -d; });
     const mediaMode = (type === 'saved-video' || type === 'video') ? 'video' : (type === 'image' ? 'image' : 'all');
     const lightboxRaw = mediaMode === 'video' ? [] : posts.flatMap(p => savedGroups(p.media, 'image').map(variants => ({post: p, variants})));
-    images = dedupeEntriesAcrossPosts(lightboxRaw).map(entry => ({key: mediaKey(entry.post, entry.variants[0]), post: entry.post, media: entry.variants[0]}));
+    imageKeyAlias = new Map();
+    images = dedupeEntriesAcrossPosts(lightboxRaw).map(entry => {
+      const canonical = mediaKey(entry.post, entry.variants[0]);
+      for (const alias of (entry.aliases || [canonical])) imageKeyAlias.set(alias, canonical);
+      return {key: canonical, post: entry.post, media: entry.variants[0]};
+    });
     if ($('lightbox').open) updateImage(false);
     $('result-count').textContent = remote ? `${remoteTotal.toLocaleString()} 条帖子 · 已载入 ${posts.length.toLocaleString()} 条` : `${posts.length.toLocaleString()} 条帖子`;
     const container = $('timeline');
@@ -473,7 +480,7 @@
     if (!sameContent) { pageSequence++; remote = fetchPage; pageBusy = false; remoteTotal = manifest.counts?.posts || 0; }
     if (changed) {
       remember(); cards.clear(); headings.clear(); signature = ''; shown = 40; restore = null; imageKey = ''; if ($('lightbox').open) $('lightbox').close();
-      if (fetchPage) { $('timeline').replaceChildren(); images = []; $('load-more').hidden = true; }
+      if (fetchPage) { $('timeline').replaceChildren(); images = []; imageKeyAlias = new Map(); $('load-more').hidden = true; }
       for (const id of filterIds) $(id).value = id === 'search' ? '' : id === 'sort' ? 'desc' : 'all';
       try { restore = JSON.parse(localStorage.getItem('wayback-filters:' + manifest.username)); } catch {}
       if (restore && typeof restore === 'object') {
@@ -574,6 +581,6 @@
   $('next-image').addEventListener('click', () => stepImage(1));
   $('lightbox').addEventListener('keydown', e => { if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); stepImage(e.key === 'ArrowLeft' ? -1 : 1); } });
   $('lightbox').addEventListener('click', e => { if (e.target === $('lightbox')) $('lightbox').close(); });
-  window.Gallery = {show};
+  window.Gallery = {show, setViewMode};
   if (window.ARCHIVE_DATA) show(window.ARCHIVE_DATA);
 })();

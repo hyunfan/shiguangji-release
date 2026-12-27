@@ -1650,3 +1650,56 @@ test('media hub modal displays library stats, filters, dedupe badge, export zip 
   assert.match(hubCalls.at(-1),/kind=video/);
   assert.match(app.get('hub-export-zip').href,/kind=video/);
 });
+
+test('locatePost resets active type/month filters and switches back to timeline',async()=>{
+  const setModeCalls=[];
+  const app=createApp({users:['alice'],handler:(call,server)=>{
+    if(call.path==='/api/state')return response({token:server.token,capabilities:['new_files_viewer'],stages:{},
+      job:{...idleJob(),username:'alice',status:'complete',new_files_list:[{path:'media/a.jpg',kind:'image',post_id:'77',source:'wayback'}],new_files_total:1}});
+  }});
+  await settle();
+  app.get('type-filter').value='saved-video';
+  app.get('month-filter').value='2025-01';
+  let searchEvents=0;
+  app.get('search').addEventListener('input',()=>{searchEvents++;});
+  await app.get('job-new-files-btn').fire('click');
+  const card=app.get('new-files-grid').children[0];
+  const locateBtn=card.children[1].children.at(-1).children.at(-1);
+  await locateBtn.fire('click');await settle();
+  assert.equal(app.get('type-filter').value,'all');
+  assert.equal(app.get('month-filter').value,'all');
+  assert.equal(app.get('search').value,'77');
+  assert.equal(searchEvents,1);
+  assert.equal(setModeCalls.length,0);
+});
+
+test('rapidly switching recent-new-files and recent-saved-media ignores stale out-of-order responses',async()=>{
+  const slowRecent=deferred();
+  const app=createApp({users:['alice'],handler:(call,server)=>{
+    if(call.path==='/api/state')return response({token:server.token,capabilities:['recent_new_files','recent_saved_media','download_new_files'],stages:{},
+      job:{...idleJob(),username:'alice',status:'complete'},recent_new_files_count:1});
+    if(call.path==='/api/recent-new-files')return slowRecent.promise;
+    if(call.path==='/api/recent-saved-media')return response({
+      items:[{handle:'alice',path:'media/saved1.jpg',kind:'image',post_id:'2',text:'saved item',bytes:500,source:'wayback'}],
+      total:1,accounts:[{handle:'alice',count:1}],
+    });
+  }});
+  await settle();
+  const openRecent=app.get('recent-new-files-btn').fire('click');
+  await settle();
+  // While recent is still loading, download button must stay hidden
+  assert.equal(app.get('new-files-download-zip').hidden,true);
+  // Switch to saved mode before recent resolves
+  await app.get('new-files-mode-saved').fire('click');await settle();
+  assert.equal(app.get('new-files-title').textContent,'最近落盘媒体');
+  assert.equal(app.get('new-files-grid').children.length,1);
+  // Now resolve stale recent response — UI must NOT be overwritten!
+  slowRecent.resolve(response({
+    items:[{handle:'alice',path:'media/stale1.jpg',kind:'image',post_id:'1',text:'stale item',bytes:300,source:'wayback'}],
+    total:1,accounts:[{handle:'alice',count:1}],
+  }));
+  await openRecent;await settle();
+  assert.equal(app.get('new-files-title').textContent,'最近落盘媒体');
+  assert.match(app.get('new-files-grid').textContent,/saved item/);
+  assert.doesNotMatch(app.get('new-files-grid').textContent,/stale item/);
+});

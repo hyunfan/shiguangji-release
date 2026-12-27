@@ -60,4 +60,6 @@ def delete_collection(base, handle):
         finally:
             catalog.close()
     from shiguangji.storage.media_hub import invalidate_media_hub
+    from shiguangji.storage.recent_new_files import invalidate_recent_new_files
     invalidate_media_hub(root)
+    invalidate_recent_new_files(root)

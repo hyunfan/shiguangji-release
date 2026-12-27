@@ -189,8 +189,8 @@ def copy_verified(source, target, sha, pulse, *, source_verified=False):
         return False
     if not source_verified and file_digest(source, pulse) != sha:
         raise ValueError('本地备份文件校验失败，未发布网盘索引：' + source.name)
-    require_space(source, source.stat().st_size)
-    target.parent.mkdir(exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    require_space(target.parent, source.stat().st_size)
     streamed = hashlib.sha256()
     with source.open('rb') as reader, target.open('wb') as writer:
         for block in iter(lambda: reader.read(CHUNK), b''):
@@ -443,7 +443,14 @@ class CloudBackup:
         finally:
             if child.poll() is None:
                 child.terminate()
-                child.wait(timeout=3)
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    try:
+                        child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        pass
 
     def run(self):
         failures = 0
