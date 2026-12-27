@@ -158,11 +158,38 @@
     }
     $('collection').scrollIntoView?.({behavior: 'smooth', block: 'start'});
   }
+  function collapsePairedCovers(items, defaultHandle = '') {
+    const videoKeys = new Set();
+    const coverPoster = new Map();
+    for (const it of items) {
+      const h = it.handle || defaultHandle;
+      if (!it.asset_key) continue;
+      const key = h + '|' + it.asset_key;
+      if (it.kind === 'video') videoKeys.add(key);
+      else if (it.is_cover && !coverPoster.has(key)) coverPoster.set(key, it.path);
+    }
+    const result = [];
+    for (const it of items) {
+      const h = it.handle || defaultHandle;
+      const key = it.asset_key ? h + '|' + it.asset_key : '';
+      if (it.is_cover && key && videoKeys.has(key)) continue;
+      if (it.kind === 'video' && !it.poster_path && key && coverPoster.has(key)) {
+        result.push({...it, poster_path: coverPoster.get(key)});
+      } else {
+        result.push(it);
+      }
+    }
+    return result;
+  }
   function renderNewFiles() {
     const modal = state.newFilesModal;
     if (!modal) return;
-    const {mode, handle, items, total, filter, account, accounts} = modal;
+    const {mode, handle, items: rawItems, total, filter, account} = modal;
+    const items = collapsePairedCovers(rawItems, handle);
     const isAll = mode === 'recent' || mode === 'saved';
+    const acctCounts = new Map();
+    if (isAll) for (const it of items) acctCounts.set(it.handle, (acctCounts.get(it.handle) || 0) + 1);
+    const accounts = [...acctCounts.entries()].map(([h, c]) => ({handle: h, count: c}));
     const scoped = isAll && account !== 'all' ? items.filter(it => it.handle === account) : items;
     const images = scoped.filter(it => it.kind !== 'video').length;
     const videos = scoped.filter(it => it.kind === 'video').length;
@@ -225,6 +252,8 @@
       if (item.kind === 'video') {
         const video = el('video');
         video.src = url; video.controls = true; video.preload = 'metadata'; video.playsInline = true;
+        const posterUrl = item.poster_path ? safeMediaUrl(itemHandle, item.poster_path) : '';
+        if (posterUrl) video.poster = posterUrl;
         media.append(video);
       } else {
         const link = el('a', 'new-file-preview');

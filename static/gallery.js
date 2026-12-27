@@ -57,18 +57,74 @@
     const size = sources.find(i => i.width > 0 && i.height > 0) || candidates.sort((a, b) => b.width * b.height - a.width * a.height)[0] || {width: 0, height: 0};
     return {key: [...identities][0], width: size.width, height: size.height};
   }
+  function mediaAssetKey(m) {
+    const keys = new Set();
+    const vals = [m.key, ...(Array.isArray(m.urls) ? m.urls : []), m.source_url, m.provenance?.source_url, m.archive_url];
+    for (const raw of vals) {
+      if (typeof raw !== 'string') continue;
+      try {
+        let url = new URL(/^(?:video|pbs)\.twimg\.com\//i.test(raw) ? 'https://' + raw : raw);
+        if (url.hostname === 'web.archive.org') {
+          const replay = url.pathname.match(/^\/web\/(?:\d{1,14}|\*)[a-z_]*\/(https?:\/\/.+)$/i);
+          if (!replay) continue;
+          url = new URL(replay[1]);
+        }
+        if (m.kind === 'video' && url.hostname === 'video.twimg.com') {
+          const v = url.pathname.match(/^\/(ext_tw_video|amplify_video)\/(\d+)\//);
+          if (v) keys.add(v[1] + '/' + v[2]);
+          const gif = url.pathname.match(/^\/tweet_video\/([\w-]+)(?:\.|$)/);
+          if (gif) keys.add('tweet_video/' + gif[1]);
+        } else if (m.kind === 'image' && url.hostname === 'pbs.twimg.com') {
+          const t = url.pathname.match(/^\/(ext_tw_video|amplify_video)_thumb\/(\d+)\//);
+          if (t) keys.add(t[1] + '/' + t[2]);
+          const gt = url.pathname.match(/^\/tweet_video_thumb\/([\w-]+)(?:\.|$)/);
+          if (gt) keys.add('tweet_video/' + gt[1]);
+        }
+      } catch {}
+    }
+    return keys.size === 1 ? [...keys][0] : '';
+  }
   function savedGroups(media) {
+    const saved = media.filter(isSaved);
+    const savedVideoKeys = new Set();
+    const coverByKey = new Map();
+    for (const m of saved) {
+      const akey = mediaAssetKey(m);
+      if (!akey) continue;
+      if (m.kind === 'video') savedVideoKeys.add(akey);
+      else if (isVideoCover(m) && !coverByKey.has(akey)) coverByKey.set(akey, m);
+    }
     const groups = [], videos = new Map();
-    for (const m of media.filter(isSaved)) {
+    for (const m of saved) {
+      if (isVideoCover(m)) {
+        const akey = mediaAssetKey(m);
+        if (akey && savedVideoKeys.has(akey)) continue;
+      }
       const info = videoInfo(m);
-      if (!info) { groups.push([m]); continue; }
+      if (!info) {
+        const g = [m];
+        if (m.kind === 'video') { const akey = mediaAssetKey(m); if (akey && coverByKey.has(akey)) g.poster = coverByKey.get(akey); }
+        groups.push(g);
+        continue;
+      }
       let group = videos.get(info.key);
-      if (!group) { group = []; videos.set(info.key, group); groups.push(group); }
+      if (!group) {
+        group = [];
+        if (coverByKey.has(info.key)) group.poster = coverByKey.get(info.key);
+        videos.set(info.key, group);
+        groups.push(group);
+      }
       const digest = typeof m.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(m.sha256) ? m.sha256.toLowerCase() : '';
       if (!group.some(o => o.path === m.path || (digest && typeof o.sha256 === 'string' && o.sha256.toLowerCase() === digest && Number.isInteger(m.bytes) && m.bytes > 0 && m.bytes === o.bytes))) group.push(m);
     }
     for (const g of groups) if (g.length > 1) g.sort((a, b) => { const x = videoInfo(a), y = videoInfo(b); return y.width * y.height - x.width * x.height; });
     return groups;
+  }
+  function isRedundantCover(post, m) {
+    if (!isVideoCover(m)) return false;
+    const akey = mediaAssetKey(m);
+    if (!akey) return false;
+    return post.media.some(other => other.kind === 'video' && isSaved(other) && mediaAssetKey(other) === akey);
   }
   const videoVariantLabel = (m, i) => {
     const info = videoInfo(m), size = Number(m.bytes);
@@ -169,6 +225,7 @@
         const m = variants[0], frame = node('div', 'media-frame'), src = localPath(m.path);
         if (m.kind === 'video') {
           const video = node('video'); video.controls = true; video.preload = 'metadata'; video.playsInline = true;
+          if (variants.poster) video.poster = localPath(variants.poster.path);
           const err = mediaError(video, frame, 'video'); frame.append(video); video.src = src;
           const dl = node('div', 'video-download'), source = node('div', 'video-source');
           const setMeta = cur => { dl.replaceChildren(downloadLink(cur)); source.replaceChildren(sourceDetails(cur)); };
@@ -243,6 +300,7 @@
     const m = variants[0], tile = node('div', 'wall-tile'), media = node('div', 'wall-media'), src = localPath(m.path);
     if (m.kind === 'video') {
       const video = node('video'); video.controls = true; video.preload = 'metadata'; video.playsInline = true;
+      if (variants.poster) video.poster = localPath(variants.poster.path);
       mediaError(video, media, 'video'); media.append(video); video.src = src;
       media.append(node('span', 'new-file-badge', '视频'));
     } else {
@@ -270,7 +328,7 @@
       (type === 'all' || (type === 'saved' && p.media.some(isSaved)) || (type === 'saved-video' && p.media.some(m => isSaved(m) && m.kind === 'video')) || (type === 'text' && !p.media.length) ||
       (type === 'missing' && p.media.some(m => !isSaved(m))) || (type === 'missing-text' && !(p.text || '').trim()) || (type === 'image' && p.media.some(m => m.kind === 'image')) || (type === 'video' && p.media.some(m => ['video', 'hls'].includes(m.kind)))))
       .sort((a, b) => { if (!a.created_at && b.created_at) return 1; if (a.created_at && !b.created_at) return -1; const d = (a.created_at || '').localeCompare(b.created_at || '') || (BigInt(a.id) > BigInt(b.id) ? 1 : BigInt(a.id) < BigInt(b.id) ? -1 : 0); return asc ? d : -d; });
-    images = posts.flatMap(p => p.media.filter(m => m.kind === 'image' && isSaved(m)).map(m => ({key: mediaKey(p, m), post: p, media: m})));
+    images = posts.flatMap(p => p.media.filter(m => m.kind === 'image' && isSaved(m) && !isRedundantCover(p, m)).map(m => ({key: mediaKey(p, m), post: p, media: m})));
     if ($('lightbox').open) updateImage(false);
     $('result-count').textContent = remote ? `${remoteTotal.toLocaleString()} 条帖子 · 已载入 ${posts.length.toLocaleString()} 条` : `${posts.length.toLocaleString()} 条帖子`;
     const container = $('timeline');

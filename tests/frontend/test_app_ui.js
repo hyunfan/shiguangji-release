@@ -1592,3 +1592,22 @@ test('pinning floats favorite account to top, fill-incomplete populates queue an
   await app.get('new-files-filter-video').fire('click');
   assert.match(app.get('new-files-download-zip').href,/mode=recent.*kind=video/);
 });
+
+test('new-files modal collapses paired video cover onto video poster while preserving unpaired cover',async()=>{
+  const items=[
+    {path:'media/v1.mp4',kind:'video',is_cover:false,asset_key:'ext_tw_video/555',post_id:'10',source:'wayback'},
+    {path:'media/c1.jpg',kind:'image',is_cover:true,asset_key:'ext_tw_video/555',post_id:'10',source:'wayback'},
+    {path:'media/c2.jpg',kind:'image',is_cover:true,asset_key:'ext_tw_video/666',post_id:'11',source:'wayback'},
+  ];
+  const app=createApp({handler:(call,server)=>{
+    if(call.path==='/api/state')return response({token:server.token,capabilities:['new_files_viewer'],stages:{},
+      job:{...idleJob(),username:'alice',status:'complete',new_files_list:items,new_files_total:3}});
+  }});
+  await settle();
+  await app.get('job-new-files-btn').fire('click');
+  assert.equal(app.get('new-files-grid').children.length,2,'paired cover must collapse into video poster');
+  const videoEl=app.get('new-files-grid').children[0].children[0].children[0];
+  assert.equal(videoEl.tagName,'video');
+  assert.equal(videoEl.poster,'/collections/alice/media/c1.jpg');
+  assert.match(app.get('new-files-grid').children[1].textContent,/视频封面/);
+});

@@ -9,6 +9,7 @@ import threading
 import time
 from shiguangji.core.atomic_io import atomic_write_text
 from shiguangji.core.stored_text import file_stamp
+from shiguangji.media.media_inventory import is_cover, is_saved, media_asset_key
 
 JOURNAL_NAME = '.recent-new-files.json'
 MAX_RECENT_ITEMS = 500
@@ -35,6 +36,8 @@ def _clean_item(handle, item, *, run_id='', added_at=''):
         'path': path,
         'kind': 'video' if item.get('kind') == 'video' else 'image',
         'is_cover': bool(item.get('is_cover')),
+        'asset_key': str(item.get('asset_key') or ''),
+        'poster_path': str(item.get('poster_path') or '') if _valid_path(item.get('poster_path')) else '',
         'post_id': str(item.get('post_id') or ''),
         'shortcode': str(item.get('shortcode') or ''),
         'created_at': str(item.get('created_at') or ''),
@@ -185,7 +188,7 @@ def read_recent_saved_media(base, *, limit=150):
         return {'items': [], 'total': 0, 'accounts': []}
     candidates.sort(key=lambda r: r[0], reverse=True)
     total = len(candidates)
-    top = candidates[:limit]
+    top = candidates[:limit * 3]
     handles_needed = {r[1] for r in top}
     meta_by_handle = {}
     for handle in handles_needed:
@@ -197,22 +200,49 @@ def read_recent_saved_media(base, *, limit=150):
                 sc = str(post.get('shortcode') or '')
                 created = str(post.get('created_at') or '')
                 text = ' '.join(str(post.get('text') or '').split())[:140]
-                for media in post.get('media', []):
+                media_list = post.get('media', [])
+                saved_video_keys = {k for m in media_list if m.get('kind') == 'video' and is_saved(m) and (k := media_asset_key(m))}
+                best_video_path = {}
+                for m in media_list:
+                    if m.get('kind') == 'video' and is_saved(m) and (k := media_asset_key(m)):
+                        sz = int(m.get('bytes') or 0)
+                        if k not in best_video_path or sz > best_video_path[k][0]:
+                            best_video_path[k] = (sz, m['path'])
+                cover_by_key = {}
+                for m in media_list:
+                    if m.get('kind') == 'image' and is_saved(m) and is_cover(m) and (k := media_asset_key(m)):
+                        cover_by_key.setdefault(k, m['path'])
+                for media in media_list:
                     mpath = media.get('path')
                     if isinstance(mpath, str) and mpath not in path_meta:
-                        path_meta[mpath] = (pid, sc, created, text, str(media.get('source') or 'wayback'))
+                        akey = media_asset_key(media)
+                        cov = is_cover(media)
+                        poster = cover_by_key.get(akey, '') if media.get('kind') == 'video' and akey else ''
+                        redundant_cover = bool(cov and akey and akey in saved_video_keys)
+                        redundant_variant = bool(media.get('kind') == 'video' and akey and best_video_path.get(akey, (0, ''))[1] not in {'', mpath})
+                        path_meta[mpath] = (pid, sc, created, text, str(media.get('source') or 'wayback'), cov, akey, poster, redundant_cover or redundant_variant)
         except (OSError, ValueError, TypeError):
             pass
         meta_by_handle[handle] = path_meta
-    items, counts = [], {}
+    items, counts, seen_videos = [], {}, set()
     for mtime_ns, handle, rel_path, is_vid, size in top:
-        pid, sc, created, text, source = meta_by_handle.get(handle, {}).get(rel_path, ('', '', '', '', 'wayback'))
+        pid, sc, created, text, source, cov, akey, poster, redundant = meta_by_handle.get(handle, {}).get(
+            rel_path, ('', '', '', '', 'wayback', False, '', '', False))
+        if redundant:
+            continue
+        if is_vid and akey:
+            vkey = (handle, akey)
+            if vkey in seen_videos:
+                continue
+            seen_videos.add(vkey)
         saved_iso = datetime.fromtimestamp(mtime_ns / 1e9, timezone.utc).isoformat().replace('+00:00', 'Z')
         items.append({
             'handle': handle,
             'path': rel_path,
             'kind': 'video' if is_vid else 'image',
-            'is_cover': False,
+            'is_cover': cov,
+            'asset_key': akey,
+            'poster_path': poster,
             'post_id': pid,
             'shortcode': sc,
             'created_at': created or saved_iso,
@@ -223,6 +253,8 @@ def read_recent_saved_media(base, *, limit=150):
             'reused': False,
         })
         counts[handle] = counts.get(handle, 0) + 1
+        if len(items) >= limit:
+            break
     result = {'items': items, 'total': total, 'accounts': [{'handle': h, 'count': c} for h, c in counts.items()]}
     with _lock:
         _saved_cache[cache_key] = (now_mono, result)

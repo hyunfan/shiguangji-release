@@ -49,6 +49,27 @@ def video_identity(media):
     return (next(iter(identities)) if len(identities) == 1 else '', len(identities) > 1)
 
 
+def media_asset_key(media):
+    """Explicit shared asset ID linking a video and its cover thumbnail (never fuzzy)."""
+    keys = set()
+    kind = media.get('kind')
+    for value in values(media):
+        url = address(value)
+        if not url:
+            continue
+        if kind in {'video', 'hls'} and url.hostname == 'video.twimg.com':
+            if m := re.match(r'^/(ext_tw_video|amplify_video)/(\d+)/', url.path):
+                keys.add(f'{m[1]}/{m[2]}')
+            elif m := re.match(r'^/tweet_video/([\w-]+)(?:\.|$)', url.path):
+                keys.add(f'tweet_video/{m[1]}')
+        elif kind == 'image' and url.hostname == 'pbs.twimg.com':
+            if m := re.match(r'^/(ext_tw_video|amplify_video)_thumb/(\d+)/', url.path):
+                keys.add(f'{m[1]}/{m[2]}')
+            elif m := re.match(r'^/tweet_video_thumb/([\w-]+)(?:\.|$)', url.path):
+                keys.add(f'tweet_video/{m[1]}')
+    return next(iter(keys)) if len(keys) == 1 else ''
+
+
 def is_cover(media):
     if media.get('kind') != 'image':
         return False
@@ -155,6 +176,7 @@ def new_media_records(posts, saved_paths, *, reused_paths=(), limit=NEW_MEDIA_LI
                 'path': path,
                 'kind': 'video' if media.get('kind') == 'video' else 'image',
                 'is_cover': is_cover(media),
+                'asset_key': media_asset_key(media),
                 'post_id': pid,
                 'shortcode': shortcode,
                 'created_at': created_at,

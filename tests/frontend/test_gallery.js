@@ -546,3 +546,49 @@ test('media wall view renders saved tiles, opens lightbox and jumps back to time
   g.get('view-timeline').fire('click');
   assert.equal(g.get('type-filter').value,'all');
 });
+
+test('saved video folds its matching cover into video poster across timeline, media wall and lightbox',()=>{
+  const g=createGallery(),data=manifest('alice',3);
+  data.posts[0].media=[
+    {kind:'video',status:'saved',path:'media/v1.mp4',key:'video.twimg.com/ext_tw_video/111/pu/vid/720x1280/v1.mp4'},
+    {kind:'image',status:'saved',path:'media/c1.jpg',key:'pbs.twimg.com/ext_tw_video_thumb/111/pu/img/c1.jpg'},
+    {kind:'image',status:'saved',path:'media/photo.jpg',key:'pbs.twimg.com/media/ordinary.jpg'},
+  ];
+  data.posts[1].media=[
+    {kind:'video',status:'saved',path:'media/gif.mp4',key:'video.twimg.com/tweet_video/AbCdEf.mp4'},
+    {kind:'image',status:'saved',path:'media/gif_c.jpg',key:'pbs.twimg.com/tweet_video_thumb/AbCdEf.jpg'},
+  ];
+  data.posts[2].media=[
+    {kind:'video',status:'missing',path:'',key:'video.twimg.com/amplify_video/222/vid/720x1280/m.mp4'},
+    {kind:'image',status:'saved',path:'media/only_cover.jpg',key:'pbs.twimg.com/amplify_video_thumb/222/img/c2.jpg'},
+  ];
+  const original=structuredClone(data);
+  g.show(data);
+  // Post 0: 1 video (with poster c1.jpg) + 1 ordinary photo (NO duplicate c1.jpg img!)
+  const a0=articles(g)[0];
+  assert.equal(findAll(a0,'video').length,1);
+  assert.equal(find(a0,'video').poster,'media/c1.jpg');
+  assert.equal(findAll(a0,'img').length,1);
+  assert.equal(find(a0,'img').src,'media/photo.jpg');
+  // Post 1: tweet_video GIF folds its cover -> single-column hero grid with 1 video & 0 imgs
+  const a1=articles(g)[1];
+  assert.equal(findAll(a1,'video').length,1);
+  assert.equal(find(a1,'video').poster,'media/gif_c.jpg');
+  assert.equal(findAll(a1,'img').length,0);
+  assert.ok(findClass(a1,'media-grid single'));
+  // Post 2: video missing -> standalone cover MUST stay visible!
+  const a2=articles(g)[2];
+  assert.equal(findAll(a2,'video').length,0);
+  assert.equal(findAll(a2,'img').length,1);
+  assert.match(a2.textContent,/视频封面（图片）/);
+  // Lightbox skips paired covers (only photo.jpg + only_cover.jpg = 2 images!)
+  find(a0,'button').fire('click');
+  assert.equal(g.get('image-count').textContent,'1 / 2');
+  g.get('close-lightbox').fire('click');
+  // Media wall also deduplicates paired covers (2 videos + 1 photo + 1 orphan cover = 4 tiles)
+  g.get('view-wall').fire('click');
+  const tiles=g.get('timeline').children.filter(c=>c.className==='wall-tile');
+  assert.equal(tiles.length,4);
+  assert.equal(find(tiles[0],'video').poster,'media/c1.jpg');
+  assert.deepEqual(data,original);
+});
