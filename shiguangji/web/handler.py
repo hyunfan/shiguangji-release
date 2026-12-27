@@ -22,7 +22,7 @@ from shiguangji.web.security import local_origins, valid_host
 LOG = logging.getLogger("shiguangji.app")
 CSP = ("default-src 'self'; img-src 'self' data:; media-src 'self'; script-src 'self'; style-src 'self'; "
        "connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
-DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -34,11 +34,25 @@ class LocalServer(ThreadingHTTPServer):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
+    def handle_error(self, request, client_address):
+        import sys
+        exc = sys.exc_info()[1]
+        if isinstance(exc, DISCONNECTED):
+            return
+        super().handle_error(request, client_address)
+
 
 class LocalHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
     server_version = "XWaybackLibrary/" + VERSION
     env = None  # the application module, set by the entry script's subclass
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except DISCONNECTED:
+            self.close_connection = True
 
     def log_message(self, fmt, *args):
         pass

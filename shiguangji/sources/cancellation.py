@@ -76,6 +76,12 @@ class KeepAliveHTTPSHandler(HTTPSHandler):
                 conn, ts = bucket.pop()
                 if now_t - ts <= self._ttl and conn.sock is not None:
                     conn.timeout = timeout
+                    if callable(settimeout := getattr(conn.sock, 'settimeout', None)):
+                        try:
+                            settimeout(timeout)
+                        except OSError:
+                            _close_quiet(conn)
+                            continue
                     return conn, True
                 _close_quiet(conn)
         if len(key) == 4:
@@ -144,7 +150,7 @@ class KeepAliveHTTPSHandler(HTTPSHandler):
                 info = addinfourl(_PooledResponse(resp, self, key, conn), resp.headers, req.full_url, resp.status)
                 info.msg = resp.reason
                 return info
-            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError, OSError) as err:
+            except (http.client.HTTPException, ConnectionResetError, BrokenPipeError, OSError) as err:
                 _close_quiet(conn)
                 if reused and attempt == 0:
                     continue

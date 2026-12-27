@@ -116,15 +116,19 @@ def _discover_wayback_mirrors(collector, handles):
     if not collector.retry_policy.host_allowed("web.archive.org"):
         return 0, 0
     seen_captures = _load_seen(collector, "mirror_seen_v1")
-    fetched = new_posts = new_media = 0
+    fetched = new_posts = new_media = consecutive_errors = 0
     saved_attempts = getattr(collector.client, "attempts", None)
+    stop_mirrors = False
     for handle in handles[:3]:
+        if stop_mirrors:
+            break
         for host, suffix, kind in WAYBACK_MIRROR_TARGETS:
             collector.client.check()
             if not collector.retry_policy.host_allowed("web.archive.org"):
+                stop_mirrors = True
                 break
             query_url = f"{host}/{handle}{suffix}"
-            prev = collector.store.db.execute("SELECT checked_at,error FROM queries WHERE url=?", (query_url,)).fetchone()
+            prev = collector.store.db.execute("SELECT updated,error FROM queries WHERE url=?", (query_url,)).fetchone()
             if prev and not prev[1]:
                 try:
                     if 0 <= age_seconds(prev[0]) < 86400:
@@ -143,12 +147,17 @@ def _discover_wayback_mirrors(collector, handles):
                         break
                 collector.store.db.execute("INSERT OR REPLACE INTO queries VALUES(?,?,?)", (query_url, now(), ""))
                 collector.store.db.commit()
-            except ArchiveError:
+                consecutive_errors = 0
+            except ArchiveError as err:
                 if saved_host_state is not None and isinstance(hosts_map, dict):
                     if saved_host_state is False:
                         hosts_map.pop("web.archive.org", None)
                     else:
                         hosts_map["web.archive.org"] = saved_host_state
+                consecutive_errors += 1
+                if getattr(err, "reason", "") == "retry_cooldown" or consecutive_errors >= 2:
+                    stop_mirrors = True
+                    break
                 continue
             finally:
                 if saved_attempts is not None:
@@ -285,8 +294,19 @@ def discover_mirror_archives(collector):
     if collector.options.get("_skip_pages"):
         return
     handles = search_handles(collector.identity)
-    wb_posts, wb_media = _discover_wayback_mirrors(collector, handles)
-    cc_posts, cc_media = _discover_common_crawl_pages(collector, handles)
+    wb_posts = wb_media = cc_posts = cc_media = 0
+    for fn_name, fn in (("wayback_mirrors", _discover_wayback_mirrors), ("common_crawl_pages", _discover_common_crawl_pages)):
+        try:
+            posts, media = fn(collector, handles)
+            if fn_name == "wayback_mirrors":
+                wb_posts, wb_media = posts, media
+            else:
+                cc_posts, cc_media = posts, media
+        except Exception as error:
+            if (type(error).__name__ in {"Cancelled", "CancelledError", "StorageLow", "RunLimit"}
+                    or getattr(error, "batch_stop", False)):
+                raise
+            collector.log(f"扩展镜像发现（{fn_name}）跳过：{error}")
     total_posts, total_media = wb_posts + cc_posts, wb_media + cc_media
     if total_posts or total_media:
         collector.log(f"扩展历史镜像与 Common Crawl 页面发现：新增 {total_posts} 条帖子线索、发现 {total_media} 项媒体链接。")

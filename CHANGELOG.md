@@ -1,5 +1,11 @@
 # 更新记录
 
+## 1.42.0 · 2026-12-28
+
+- 修复 1.39–1.41 版本完整采集模式必现「任务异常：no such column: checked_at」导致任务失败的严重缺陷并全面加固稳定性：
+  - **修复扩展镜像查询列名错误与容错隔离**（`mirror_archives.py`）：将 `queries` 表查询从不存在的 `checked_at` 修正为实际列名 `updated`；在 Wayback 镜像发现遇到连续 2 次网络/503 超时或主机冷却时立即熔断退出，不再无效空等后续镜像目标；为扩展镜像与 Common Crawl 辅助发现增加异常隔离，任何非控制类异常仅记入日志、不再导致主采集任务失败中断。
+  - **加固 Keep-Alive 复用连接超时与本地 HTTP/1.1 断连日志**（`cancellation.py`、`handler.py`）：`KeepAliveHTTPSHandler` 复用空闲连接时同步刷新底层 `socket.settimeout()`，并将旧连接瞬断重试范围扩展至 `http.client.HTTPException`；本地 Web 服务为 HTTP/1.1 长连接设置 30 秒空闲超时并静默忽略浏览器主动关闭连接产生的 `ConnectionAbortedError`（WinError 10053）/ `ConnectionResetError` 噪声堆栈。
+
 ## 1.41.0 · 2026-12-27
 
 - 彻底消除视频页混入照片与各视图重复媒体展示：
